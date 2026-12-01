@@ -184,7 +184,7 @@ module tb_m4;
         // Write sink
         if (!host_req.req.is_read) begin
           for (int i = 0; i < 64; i++) begin
-            int unsigned off = (int'(host_req.req.addr) + i) % HOST_MEM_SIZE;
+            automatic int unsigned off = (int'(host_req.req.addr) + i) % HOST_MEM_SIZE;
             host_mem[off] <= host_req.wdata[8*i +: 8];
           end
         end
@@ -193,7 +193,7 @@ module tb_m4;
       // Read completion generator
       if (!cpl_active) begin
         if (host_req.valid && host_req_ready && host_req.req.is_read) begin
-          logic [7:0] total_beats;
+          automatic logic [7:0] total_beats;
           total_beats = 8'((host_req.req.len_bytes + 13'd63) >> 6);
           cpl_active     <= 1'b1;
           cpl_addr       <= host_req.req.addr + 64;
@@ -208,7 +208,7 @@ module tb_m4;
           host_cpl.meta.status     <= CPL_SC;
           host_cpl.meta.last       <= (total_beats <= 8'd1);
           for (int i = 0; i < 64; i++) begin
-            int unsigned off = (int'(host_req.req.addr) + i) % HOST_MEM_SIZE;
+            automatic int unsigned off = (int'(host_req.req.addr) + i) % HOST_MEM_SIZE;
             host_cpl.rdata[8*i +: 8] <= host_mem[off];
           end
         end else begin
@@ -230,7 +230,7 @@ module tb_m4;
             host_cpl.meta.status     <= CPL_SC;
             host_cpl.meta.last       <= (cpl_beats_rem == 8'd1);
             for (int i = 0; i < 64; i++) begin
-              int unsigned off = (int'(cpl_addr) + i) % HOST_MEM_SIZE;
+              automatic int unsigned off = (int'(cpl_addr) + i) % HOST_MEM_SIZE;
               host_cpl.rdata[8*i +: 8] <= host_mem[off];
             end
           end
@@ -318,8 +318,8 @@ module tb_m4;
       ats_dn.ats_rsp_valid <= 1'b0;
 
       if (ats_up.ats_req_valid && ats_dn.ats_req_ready) begin
-        int match_idx = -1;
-        logic [51:0] req_vpn;
+        automatic int match_idx = -1;
+        automatic logic [51:0] req_vpn;
         req_vpn = ats_up.ats_req_addr[63:12];
 
         for (int i = 0; i < iommu_pt.size(); i++) begin

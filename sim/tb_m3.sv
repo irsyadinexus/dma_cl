@@ -152,21 +152,26 @@ module tb_m3;
 
   assign host_req_ready = (req_q.size() < 32);
 
-  // Capture incoming PCIe requests
+  // Single always_ff owns both req_q and host_cpl: intake and completion
+  // generation mutate the queue in one process (no multi-driven queue) and
+  // every block-local is automatic so initializers run per evaluation
+  // (IEEE 1800-2023 §6.21, enforced by Verilator 5.054+).
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
       req_q.delete();
+      host_cpl <= '0;
     end else begin
+      // Capture incoming PCIe requests
       if (host_req.valid && host_req_ready) begin
         if (!host_req.req.is_read) begin
           // Memory Write (MWr)
           for (int i = 0; i < 64; i++) begin
-            int unsigned off = (int'(host_req.req.addr) + i) % HOST_MEM_SIZE;
+            automatic int unsigned off = (int'(host_req.req.addr) + i) % HOST_MEM_SIZE;
             host_mem[off] <= host_req.wdata[8*i +: 8];
           end
         end else begin
           // Memory Read (MRd) — enqueue for completion
-          pending_req_t item;
+          automatic pending_req_t item;
           item.tag        = host_req.req.tag;
           item.addr       = host_req.req.addr;
           item.len_bytes  = host_req.req.len_bytes;
@@ -174,21 +179,15 @@ module tb_m3;
           req_q.push_back(item);
         end
       end
-    end
-  end
 
-  // Generate completions from queue
-  always_ff @(posedge core_clk or negedge core_rst_n) begin
-    if (!core_rst_n) begin
-      host_cpl <= '0;
-    end else begin
+      // Generate completions from queue
       if (host_cpl.valid && host_cpl_ready) begin
         host_cpl.valid <= 1'b0;
       end
 
       if (!host_cpl.valid || host_cpl_ready) begin
         if (req_q.size() > 0) begin
-          int q_idx;
+          automatic int q_idx;
           // In OOO mode, pick from back of queue if multiple items exist
           if (bfm_ooo_en && req_q.size() > 1 && req_q[$].tag[6:0] != 7'h7F) begin
             q_idx = req_q.size() - 1;
@@ -197,10 +196,10 @@ module tb_m3;
           end
 
           begin
-            int unsigned cur_addr = int'(req_q[q_idx].addr) + int'(req_q[q_idx].bytes_sent);
-            int unsigned bytes_left = int'(req_q[q_idx].len_bytes) - int'(req_q[q_idx].bytes_sent);
-            int unsigned beat_bytes = (bytes_left > 64) ? 64 : bytes_left;
-            logic is_last_beat = (int'(req_q[q_idx].bytes_sent) + beat_bytes >= int'(req_q[q_idx].len_bytes));
+            automatic int unsigned cur_addr = int'(req_q[q_idx].addr) + int'(req_q[q_idx].bytes_sent);
+            automatic int unsigned bytes_left = int'(req_q[q_idx].len_bytes) - int'(req_q[q_idx].bytes_sent);
+            automatic int unsigned beat_bytes = (bytes_left > 64) ? 64 : bytes_left;
+            automatic logic is_last_beat = (int'(req_q[q_idx].bytes_sent) + beat_bytes >= int'(req_q[q_idx].len_bytes));
 
             host_cpl.valid           <= 1'b1;
             host_cpl.meta.tag        <= req_q[q_idx].tag;
@@ -210,7 +209,7 @@ module tb_m3;
             host_cpl.meta.last       <= is_last_beat;
 
             for (int b = 0; b < 64; b++) begin
-              int unsigned off = (cur_addr + b) % HOST_MEM_SIZE;
+              automatic int unsigned off = (cur_addr + b) % HOST_MEM_SIZE;
               host_cpl.rdata[8*b +: 8] <= host_mem[off];
             end
 
@@ -306,7 +305,7 @@ module tb_m3;
   endtask
 
   task automatic clear_irq(int ch);
-    logic [19:0] base_reg = (ch < 4) ? (20'h1000 + (ch * 20'h200)) : (20'h5000 + ((ch-4) * 20'h200));
+    automatic logic [19:0] base_reg = (ch < 4) ? (20'h1000 + (ch * 20'h200)) : (20'h5000 + ((ch-4) * 20'h200));
     do begin
       repeat (5) @(posedge csr_clk);
       apb_write(base_reg + 20'h54, 32'h1);
@@ -334,7 +333,7 @@ module tb_m3;
     // 4 elements of 512 bytes each (2048 bytes total)
     // Descriptor list at 0x1000
     for (int i = 0; i < 4; i++) begin
-      logic [31:0] ctrl_w = (i == 3) ? 32'h09 : 32'h01; // CB=1, LIE=1 on last element
+      automatic logic [31:0] ctrl_w = (i == 3) ? 32'h09 : 32'h01; // CB=1, LIE=1 on last element
       build_elem(
         64'h0000_1000 + (i * 24),
         ctrl_w,
@@ -487,8 +486,8 @@ module tb_m3;
     $display("\n--- Test 6: Concurrent 8-Channel Multi-Channel Execution ---");
     // Set up 8 channels (Ch 0..3 H2C, Ch 4..7 C2H)
     for (int c = 0; c < 8; c++) begin
-      logic [19:0] base_reg = (c < 4) ? (20'h1000 + (c * 20'h200)) : (20'h5000 + ((c-4) * 20'h200));
-      logic [63:0] desc_addr = 64'h0000_8000 + (c * 64'h100);
+      automatic logic [19:0] base_reg = (c < 4) ? (20'h1000 + (c * 20'h200)) : (20'h5000 + ((c-4) * 20'h200));
+      automatic logic [63:0] desc_addr = 64'h0000_8000 + (c * 64'h100);
 
       // 1 element of 256 bytes per channel
       if (c < 4) begin
@@ -509,7 +508,7 @@ module tb_m3;
 
     // Ring all 8 doorbells
     for (int c = 0; c < 8; c++) begin
-      logic [19:0] base_reg = (c < 4) ? (20'h1000 + (c * 20'h200)) : (20'h5000 + ((c-4) * 20'h200));
+      automatic logic [19:0] base_reg = (c < 4) ? (20'h1000 + (c * 20'h200)) : (20'h5000 + ((c-4) * 20'h200));
       apb_write(base_reg + 20'h04, 32'h1);
     end
 
@@ -525,7 +524,7 @@ module tb_m3;
       end
       // Clear IRQ and disable channel
       begin
-        logic [19:0] base_reg = (c < 4) ? (20'h1000 + (c * 20'h200)) : (20'h5000 + ((c-4) * 20'h200));
+        automatic logic [19:0] base_reg = (c < 4) ? (20'h1000 + (c * 20'h200)) : (20'h5000 + ((c-4) * 20'h200));
         clear_irq(c);
         apb_write(base_reg + 20'h00, 32'h0);
       end

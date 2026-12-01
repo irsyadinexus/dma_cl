@@ -136,7 +136,7 @@ module tb_m2;
       // Write sink: capture write beat into host memory
       if (host_req.valid && !host_req.req.is_read) begin
         for (int i = 0; i < 64; i++) begin
-          int unsigned off = (int'(host_req.req.addr) + i) % HOST_MEM_SIZE;
+          automatic int unsigned off = (int'(host_req.req.addr) + i) % HOST_MEM_SIZE;
           host_mem[off] <= host_req.wdata[8*i +: 8];
         end
       end
@@ -144,7 +144,7 @@ module tb_m2;
       // Read completion engine
       if (!cpl_active) begin
         if (host_req.valid && host_req.req.is_read) begin
-          logic [7:0] total_beats;
+          automatic logic [7:0] total_beats;
           total_beats = 8'((host_req.req.len_bytes + 13'd63) >> 6);
           cpl_active     <= 1'b1;
           cpl_addr       <= host_req.req.addr + 64;
@@ -159,7 +159,7 @@ module tb_m2;
           host_cpl.meta.status     <= CPL_SC;
           host_cpl.meta.last       <= (total_beats <= 8'd1);
           for (int i = 0; i < 64; i++) begin
-            int unsigned off = (int'(host_req.req.addr) + i) % HOST_MEM_SIZE;
+            automatic int unsigned off = (int'(host_req.req.addr) + i) % HOST_MEM_SIZE;
             host_cpl.rdata[8*i +: 8] <= host_mem[off];
           end
         end else begin
@@ -181,7 +181,7 @@ module tb_m2;
             host_cpl.meta.status     <= CPL_SC;
             host_cpl.meta.last       <= (cpl_beats_rem == 8'd1);
             for (int i = 0; i < 64; i++) begin
-              int unsigned off = (int'(cpl_addr) + i) % HOST_MEM_SIZE;
+              automatic int unsigned off = (int'(cpl_addr) + i) % HOST_MEM_SIZE;
               host_cpl.rdata[8*i +: 8] <= host_mem[off];
             end
           end
