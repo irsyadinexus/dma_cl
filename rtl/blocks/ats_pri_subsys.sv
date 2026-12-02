@@ -44,7 +44,10 @@ module ats_pri_subsys #(
   output logic [31:0]            pri_status_o,
   output logic [31:0]            p2p_stat,
   output logic                   ecc_corr_o,
-  output logic                   ecc_inj_fired_o
+  output logic                   ecc_inj_fired_o,
+  // SVM latency tuning (M7)
+  input  logic [31:0]            svm_ctrl,
+  output logic [31:0]            svm_stat
 );
   import dma_pkg::*;
   import ecc_secded_pkg::*;
@@ -97,12 +100,14 @@ module ats_pri_subsys #(
   logic [ECC_BITS-1:0] atc_parity [ATC_ENTRIES];
   logic [ECC_BITS-1:0] pri_parity [PRI_CONTEXTS];
   logic [15:0]         p2p_hit_cnt;
+  logic [15:0]         hum_served_r, svm_stall_r;
   logic                ecc_corr_r;
   logic                ecc_inj_fired_r;
 
   assign ecc_corr_o      = ecc_corr_r;
   assign ecc_inj_fired_o = ecc_inj_fired_r;
   assign p2p_stat        = {15'b0, p2p_ctrl[0], p2p_hit_cnt};
+  assign svm_stat        = {hum_served_r, svm_stall_r};
 
   wire ecc_chk_en = ecc_ctrl[0];
   wire inj_atc_s  = ecc_chk_en && ecc_ctrl[1] && !ecc_ctrl[2] && (ecc_ctrl[4:3] == 2'd0);
@@ -351,6 +356,8 @@ module ats_pri_subsys #(
       last_rsp_code_r <= '0;
       skid_p2p_hit    <= 1'b0;
       p2p_hit_cnt     <= '0;
+      hum_served_r    <= '0;
+      svm_stall_r     <= '0;
       ecc_corr_r      <= 1'b0;
       ecc_inj_fired_r <= 1'b0;
       for (int i = 0; i < PRI_CONTEXTS; i++) begin
@@ -365,6 +372,16 @@ module ats_pri_subsys #(
                          ((p_state != P_IDLE) && (inj_pri_s || inj_pri_d));
 
       if (up_req.valid && up_req_ready && p2p_hit) p2p_hit_cnt <= p2p_hit_cnt + 16'd1;
+
+      // SVM tuning counters: hits served while a miss is outstanding, and cycles a
+      // request waits behind that miss (head-of-line block).
+      if ((state == T_REQ) || (state == T_WAIT)) begin
+        if (up_req.valid && up_req_ready) begin
+          if (hum_served_r != 16'hFFFF) hum_served_r <= hum_served_r + 16'd1;
+        end else if (up_req.valid && !ch_blocked) begin
+          if (svm_stall_r != 16'hFFFF) svm_stall_r <= svm_stall_r + 16'd1;
+        end
+      end
 
       case (state)
         T_IDLE: begin
@@ -634,7 +651,23 @@ module ats_pri_subsys #(
         end
 
         T_REQ, T_WAIT: begin
-          up_req_ready = 1'b0;
+          // M7 hit-under-miss: keep serving ATC hits (and P2P bypass) while one
+          // translation is outstanding, so siblings are not head-of-line blocked.
+          if (svm_ctrl[0] && up_req.valid && !ch_blocked && !atc_err_d &&
+              (p2p_bypass || (atc_hit && perm_ok))) begin
+            dn_req = up_req;
+            if (p2p_bypass) begin
+              dn_req.req.at      = AT_UNTRANSLATED;
+              dn_req.req.no_snoop = p2p_ctrl[2];
+            end else begin
+              dn_req.req.addr    = {match_fixed.ppn, up_req.req.addr[11:0]};
+              dn_req.req.at      = AT_TRANSLATED;
+              dn_req.req.no_snoop = p2p_ns;
+            end
+            up_req_ready = dn_req_ready;
+          end else begin
+            up_req_ready = 1'b0;
+          end
         end
 
         T_EMIT: begin

@@ -49,7 +49,12 @@ module csr_block #(
   input  logic [15:0]       ecc_corr_cnt_i,
   input  logic              ecc_corr_evt_i,
   input  logic              ecc_uncorr_evt_i,
-  input  logic              ecc_inj_done_i
+  input  logic              ecc_inj_done_i,
+  // BDP sizing & SVM tuning (M7)
+  output logic [31:0]       bdp_ctrl_o,
+  input  logic [31:0]       bdp_stat_i,
+  output logic [31:0]       svm_ctrl_o,
+  input  logic [31:0]       svm_stat_i
 );
   import dma_pkg::*;
 
@@ -128,6 +133,10 @@ module csr_block #(
   localparam logic [11:0] E_P2P_STATUS    = 12'h334;
   localparam logic [11:0] E_ECC_CTRL      = 12'h338;
   localparam logic [11:0] E_ECC_STATUS    = 12'h33C;
+  localparam logic [11:0] E_BDP_CTRL      = 12'h340;
+  localparam logic [11:0] E_BDP_STATUS    = 12'h344;
+  localparam logic [11:0] E_SVM_CTRL      = 12'h348;
+  localparam logic [11:0] E_SVM_STATUS    = 12'h34C;
   // sized range ends (width-clean comparisons)
   localparam logic [11:0] E_RD_STREAM_END = E_RD_STREAM + 12'(NUM_RD_CH*4);
   localparam logic [11:0] E_WR_STREAM_END = E_WR_STREAM + 12'(NUM_WR_CH*4);
@@ -151,6 +160,7 @@ module csr_block #(
   logic [31:0] ats_ctrl_r, atc_inval_r, pri_ctrl_r, p2p_ctrl_r;
   logic [31:0] p2p_base_lo_r, p2p_base_hi_r, p2p_limit_lo_r, p2p_limit_hi_r;
   logic [31:0] ecc_ctrl_r;
+  logic [31:0] bdp_ctrl_r, svm_ctrl_r;
   logic        ecc_armed_r;
   logic        ecc_uncorr_sticky, ecc_corr_sticky;
   logic        atc_inval_pulse_r;
@@ -248,6 +258,8 @@ module csr_block #(
       p2p_base_lo_r <= '0; p2p_base_hi_r <= '0;
       p2p_limit_lo_r <= '0; p2p_limit_hi_r <= '0;
       ecc_ctrl_r <= 32'h0000_0001; // ECC checking on by default (NFR-3)
+      bdp_ctrl_r <= 32'h0001_0000 | 32'(BDP_DEFAULT); // enable + default depth
+      svm_ctrl_r <= 32'h0000_0001;                     // hit-under-miss on
       ecc_armed_r <= 1'b0;
       atc_inval_pulse_r <= 1'b0;
       for (int g = 0; g < NUM_CH; g++) begin
@@ -328,6 +340,8 @@ module csr_block #(
         else if (eoff == E_P2P_LIMIT_LO) p2p_limit_lo_r <= apply_be(p2p_limit_lo_r, pwdata, pstrb);
         else if (eoff == E_P2P_LIMIT_HI) p2p_limit_hi_r <= apply_be(p2p_limit_hi_r, pwdata, pstrb);
         else if (eoff == E_ECC_CTRL)  ecc_ctrl_r   <= apply_be(ecc_ctrl_r, pwdata, pstrb);
+        else if (eoff == E_BDP_CTRL)  bdp_ctrl_r   <= apply_be(bdp_ctrl_r, pwdata, pstrb);
+        else if (eoff == E_SVM_CTRL)  svm_ctrl_r   <= apply_be(svm_ctrl_r, pwdata, pstrb);
         else if (ext_stream) stream_ctrl_r[ext_ch] <= apply_be(stream_ctrl_r[ext_ch], pwdata, pstrb);
         else if (ext_pasid)  pasid_r[ext_ch]       <= apply_be(pasid_r[ext_ch], pwdata, pstrb);
       end
@@ -443,6 +457,10 @@ module csr_block #(
       else if (eoff == E_P2P_STATUS)   rdata = p2p_stat_i;
       else if (eoff == E_ECC_CTRL)     rdata = {ecc_ctrl_r[31:2], ecc_armed_r, ecc_ctrl_r[0]};
       else if (eoff == E_ECC_STATUS)   rdata = {ecc_corr_cnt_i, 14'b0, ecc_corr_sticky, ecc_uncorr_sticky};
+      else if (eoff == E_BDP_CTRL)     rdata = bdp_ctrl_r;
+      else if (eoff == E_BDP_STATUS)   rdata = bdp_stat_i;
+      else if (eoff == E_SVM_CTRL)     rdata = svm_ctrl_r;
+      else if (eoff == E_SVM_STATUS)   rdata = svm_stat_i;
       else if (ext_stream)           rdata = stream_ctrl_r[ext_ch];
       else if (ext_pasid)            rdata = pasid_r[ext_ch];
       else rdata = 32'h0;
@@ -481,6 +499,8 @@ module csr_block #(
   assign p2p_base_o        = {p2p_base_hi_r, p2p_base_lo_r};
   assign p2p_limit_o       = {p2p_limit_hi_r, p2p_limit_lo_r};
   assign ecc_ctrl_o        = {ecc_ctrl_r[31:2], ecc_armed_r, ecc_ctrl_r[0]};
+  assign bdp_ctrl_o        = bdp_ctrl_r;
+  assign svm_ctrl_o        = svm_ctrl_r;
   assign atc_inval_o       = atc_inval_r;
   assign atc_inval_pulse_o = atc_inval_pulse_r;
 

@@ -157,6 +157,8 @@ module dma_top (
     .core_rst_n   (core_rst_n),
     .ch_qos       (ch_qos),
     .ch_block     (ch_suspend),
+    .req_credit   (req_credit),
+    .credit_stall (credit_stall),
     .ch_req       (ch_req),
     .ch_req_ready (ch_req_ready),
     .ch_cpl       (ch_cpl),
@@ -191,6 +193,43 @@ module dma_top (
   logic [NUM_CH-1:0]    ch_ecc_corr;
   logic [NUM_CH-1:0]    ch_ecc_inj;
 
+  // ---- M7: BDP outstanding-read credits + SVM tuning ----
+  logic [31:0]     bdp_ctrl, bdp_stat, svm_ctrl, svm_stat;
+  logic [15:0]     bdp_stall_cycles, outstanding_peak, outstanding_rd;
+  logic            req_credit, credit_stall;
+
+  wire bdp_en        = bdp_ctrl[16];
+  wire [15:0] bdp_depth = bdp_ctrl[15:0];
+  wire bdp_rd_grant  = host_req.valid && host_req_ready && host_req.req.is_read;
+  wire bdp_cpl_done  = host_cpl.valid && host_cpl_ready &&
+                       (host_cpl.meta.last || host_cpl.meta1.last);
+
+  assign req_credit = !bdp_en || (bdp_depth == 0) || (outstanding_rd < bdp_depth);
+  assign bdp_stat   = {outstanding_peak, bdp_stall_cycles};
+
+  always_ff @(posedge core_clk or negedge core_rst_n) begin
+    if (!core_rst_n) begin
+      outstanding_rd   <= '0;
+      bdp_stall_cycles <= '0;
+      outstanding_peak <= '0;
+    end else if (|fault_abort) begin
+      // Drained pipeline after a fault: drop stale outstanding requests.
+      outstanding_rd   <= '0;
+      if (outstanding_rd > outstanding_peak) outstanding_peak <= outstanding_rd;
+      if (credit_stall && bdp_stall_cycles != 16'hFFFF)
+        bdp_stall_cycles <= bdp_stall_cycles + 1'b1;
+    end else begin
+      if (bdp_rd_grant && !bdp_cpl_done) begin
+        outstanding_rd <= outstanding_rd + 1'b1;
+      end else if (!bdp_rd_grant && bdp_cpl_done && (outstanding_rd != 0)) begin
+        outstanding_rd <= outstanding_rd - 1'b1;
+      end
+      if (outstanding_rd > outstanding_peak) outstanding_peak <= outstanding_rd;
+      if (credit_stall && bdp_stall_cycles != 16'hFFFF)
+        bdp_stall_cycles <= bdp_stall_cycles + 1'b1;
+    end
+  end
+
   // ---- ATS/PASID/PRI Subsystem (Milestone M4) ----
   ats_pri_subsys #(.NUM_CH(NUM_CH)) u_ats (
     .core_clk        (core_clk),
@@ -221,7 +260,9 @@ module dma_top (
     .pri_status_o    (pri_status),
     .p2p_stat        (p2p_stat),
     .ecc_corr_o      (ecc_corr_subsys),
-    .ecc_inj_fired_o (ecc_inj_subsys)
+    .ecc_inj_fired_o (ecc_inj_subsys),
+    .svm_ctrl        (svm_ctrl),
+    .svm_stat        (svm_stat)
   );
 
   // ---- ECC event aggregation (core domain pulses, stretched for csr_clk) ----
@@ -296,7 +337,11 @@ module dma_top (
     .ecc_corr_cnt_i    (ecc_corr_cnt),
     .ecc_corr_evt_i    (ecc_corr_evt),
     .ecc_uncorr_evt_i  (ecc_uncorr_evt),
-    .ecc_inj_done_i    (ecc_inj_done)
+    .ecc_inj_done_i    (ecc_inj_done),
+    .bdp_ctrl_o        (bdp_ctrl),
+    .bdp_stat_i        (bdp_stat),
+    .svm_ctrl_o        (svm_ctrl),
+    .svm_stat_i        (svm_stat)
   );
 
 endmodule

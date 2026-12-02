@@ -12,6 +12,9 @@ module chan_arbiter #(
   input  logic [3:0]             ch_qos       [NUM_CH],
   // Per-channel block mask (PRI-suspended channels cannot be granted)
   input  logic [NUM_CH-1:0]      ch_block,
+  // M7 BDP: read requests need an outstanding-read credit (writes unaffected)
+  input  logic                   req_credit,
+  output logic                   credit_stall,
   // Per-channel requester & completion side
   input  dma_pkg::pcie_req_bus_t ch_req       [NUM_CH],
   output logic                   ch_req_ready [NUM_CH],
@@ -47,6 +50,7 @@ module chan_arbiter #(
     input dma_pkg::pcie_req_bus_t reqs [NUM_CH],
     input logic [7:0]             cr   [NUM_CH],
     input logic [NUM_CH-1:0]      blk,
+    input logic                   credit_ok,
     output logic                  valid,
     output logic                  refresh_req
   );
@@ -62,7 +66,8 @@ module chan_arbiter #(
     // Pass 1: find channel with valid request and available credit
     for (i = 0; i < NUM_CH; i++) begin
       idx = (int'(ptr) + i) % NUM_CH;
-      if (reqs[idx].valid && cr[idx] > 0 && !valid && !blk[idx]) begin
+      if (reqs[idx].valid && cr[idx] > 0 && !valid && !blk[idx] &&
+          (credit_ok || !reqs[idx].req.is_read)) begin
         chosen = CH_WIDTH'(idx);
         valid = 1'b1;
       end
@@ -72,7 +77,8 @@ module chan_arbiter #(
     if (!valid) begin
       for (i = 0; i < NUM_CH; i++) begin
         idx = (int'(ptr) + i) % NUM_CH;
-        if (reqs[idx].valid && !valid && !blk[idx]) begin
+        if (reqs[idx].valid && !valid && !blk[idx] &&
+            (credit_ok || !reqs[idx].req.is_read)) begin
           chosen = CH_WIDTH'(idx);
           valid = 1'b1;
           refresh_req = 1'b1;
@@ -86,7 +92,7 @@ module chan_arbiter #(
   // unconditionally so every internal temporary is assigned on all paths;
   // the burst lock then overrides the result.
   always_comb begin
-    gnt = pick_wrr_grant(rr_ptr, ch_req, credit, ch_block, gnt_valid, need_refresh);
+    gnt = pick_wrr_grant(rr_ptr, ch_req, credit, ch_block, req_credit, gnt_valid, need_refresh);
     if (in_burst && ch_block[burst_ch]) begin
       // The locked channel was suspended (PRI park): release the burst lock so
       // sibling channels are not head-of-line blocked.
@@ -153,6 +159,18 @@ module chan_arbiter #(
     m_req.valid = gnt_valid;
     for (int i = 0; i < NUM_CH; i++) begin
       ch_req_ready[i] = (gnt_valid && (gnt == CH_WIDTH'(i))) ? m_req_ready : 1'b0;
+    end
+  end
+
+  // BDP stall observed by the perf counter: a read request is pending but the
+  // grant path is held off solely by the outstanding-read credit.
+  always_comb begin
+    credit_stall = 1'b0;
+    if (!req_credit) begin
+      for (int i = 0; i < NUM_CH; i++) begin
+        if (ch_req[i].valid && ch_req[i].req.is_read && !ch_block[i] && !ch_req[i].wlast)
+          credit_stall = 1'b1;
+      end
     end
   end
 

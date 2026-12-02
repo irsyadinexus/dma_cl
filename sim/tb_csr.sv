@@ -47,7 +47,9 @@ module tb_csr;
     .p2p_ctrl_o(p2p_ctrl), .p2p_base_o(p2p_base), .p2p_limit_o(p2p_limit),
     .ecc_ctrl_o(ecc_ctrl), .p2p_stat_i(32'h0001_0002),
     .ecc_corr_cnt_i(16'h0007), .ecc_corr_evt_i(1'b0),
-    .ecc_uncorr_evt_i(1'b0), .ecc_inj_done_i(1'b0)
+    .ecc_uncorr_evt_i(1'b0), .ecc_inj_done_i(1'b0),
+    .bdp_ctrl_o(bdp_ctrl), .bdp_stat_i(32'h0003_0002),
+    .svm_ctrl_o(svm_ctrl), .svm_stat_i(32'h0005_0004)
   );
 
   // sticky doorbell capture
@@ -58,6 +60,8 @@ module tb_csr;
   always @(posedge clk) if (atc_inval_pulse) inval_seen[0] <= 1'b1;
 
   assign pri_status = 32'h0002_0103;
+
+  logic [31:0] bdp_ctrl, svm_ctrl;
 
   int errors = 0;
 

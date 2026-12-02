@@ -23,7 +23,20 @@ RTL     := $(PKG) $(BLOCKS) $(TOP)
 # on these for anything but its not-yet-consumed storage regs.
 SKEL_WAIVE := -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM
 
-.PHONY: lint lint-if lint-strict sim-csr sim-m2 sim-m3 sim-m4 sim-m5 sim-m6 synth-csr clean
+.PHONY: lint lint-if lint-strict lint-1024 sim-csr sim-m2 sim-m3 sim-m4 sim-m5 sim-m6 sim-m7 synth-csr clean
+
+# Milestone M7 wide-build lint (1024-bit datapath)
+lint-1024:
+	verilator --lint-only -sv -DDMA_DATA_WIDTH=1024 -Wall $(SKEL_WAIVE) \
+	  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
+	  --top-module dma_top $(RTL)
+
+# Milestone M7 directed simulation (1024-bit straddle, BDP, SVM tuning)
+sim-m7:
+	verilator --binary -sv --timing -DDMA_DATA_WIDTH=1024 $(SKEL_WAIVE) \
+	  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
+	  $(RTL) sim/axi_ram.sv sim/tb_m7.sv --top-module tb_m7 -o tb_m7
+	@./obj_dir/tb_m7
 
 # Milestone M6 directed simulation (stream, P2P, ECC)
 sim-m6:

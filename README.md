@@ -82,7 +82,7 @@ Maintains Linux `dmaengine` compatibility via an **eDMA/HDMA-compatible register
 │   ├── m1_paa_contract.md       # DWC PCIe Application Adapter signal mapping
 │   ├── m1_ats_pri_microspec.md  # ATS/PASID/PRI micro-architecture & FSMs
 │   └── superpowers/             # Design specs and implementation plans
-│       ├── specs/               # Milestone M3–M6 design specifications
+│       ├── specs/               # Milestone M3–M7 design specifications
 │       └── plans/               # Task-by-task executable implementation plans
 ├── rtl/
 │   ├── dma_pkg.sv               # Parameters, enums, structs, and synthesizable bus types
@@ -109,7 +109,8 @@ Maintains Linux `dmaengine` compatibility via an **eDMA/HDMA-compatible register
     ├── tb_m3.sv                 # Milestone M3 linked-list & multi-channel testbench (7 tests)
     ├── tb_m4.sv                 # Milestone M4 ATS, PASID datapath & ATC testbench (7 tests)
     ├── tb_m5.sv                 # Milestone M5 PRI suspend/resume & isolation testbench (7 tests)
-    └── tb_m6.sv                 # Milestone M6 stream, P2P & ECC testbench (9 tests)
+    ├── tb_m6.sv                 # Milestone M6 stream, P2P & ECC testbench (9 tests)
+    └── tb_m7.sv                 # Milestone M7 wide straddle, BDP & SVM testbench (5 tests)
 ```
 
 ---
@@ -505,6 +506,68 @@ make[1]: Leaving directory '/home/user/repo/dma_cl/obj_dir'
 - Verilator: cpu 0.407 s on 1 threads; allocated 14 MB
 ```
 
+### 7. Milestone M7 Wide Straddle, BDP & SVM Simulation (`make sim-m7`)
+
+```bash
+$ make lint-1024        # 1024-bit wide-build elaboration, 0 warnings
+$ make sim-m7
+verilator --binary -sv --timing -DDMA_DATA_WIDTH=1024 -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM \
+  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
+  rtl/dma_pkg.sv rtl/blocks/ecc_secded_pkg.sv rtl/blocks/dma_channel.sv rtl/blocks/chan_arbiter.sv rtl/blocks/ats_pri_subsys.sv rtl/blocks/csr_block.sv rtl/dma_top.sv sim/axi_ram.sv sim/tb_m7.sv --top-module tb_m7 -o tb_m7
+=======================================================
+ [tb_m7] Starting Milestone M7 Verification Suite (DATA_WIDTH=1024)...
+=======================================================
+
+--- Test 1: Wide RX Straddle Integrity ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   request beats (512B) = 00000004
+  [OK]   straddled TLP slots = 00000008
+  [OK]   wide RX 512B byte-exact = 00000000
+  [OK]   slot1 carried data = 00000001
+
+--- Test 2: Wide TX Write Beats ---
+  [OK]   ch4 IRQ = 00000001
+  [OK]   TX beats (512B / TLP) = 00000008
+  [OK]   TX host bytes = 00000000
+
+--- Test 3: BDP Sizing ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   BDP stall with depth=4 = 00000001
+  [OK]   BDP peak clamped at depth = 00000004
+  [OK]   BDP depth=4 data = 00000000
+  [OK]   ch0 IRQ = 00000001
+  [OK]   BDP no stall at depth=256 = 00000000
+  [OK]   BDP depth=256 data = 00000000
+
+--- Test 4: SVM Hit-Under-Miss ---
+  [OK]   ch1 IRQ = 00000001
+  [OK]   ch1 IRQ = 00000001
+  [INFO] HUM-on sibling completed in 143 core cycles
+  [OK]   HUM sibling beat ATS hold = 00000001
+  [OK]   miss channel not done = 00000000
+  [OK]   HUM served count > 0 = 00000001
+  [OK]   ch0 IRQ = 00000001
+  [OK]   HUM miss resumed data = 00000000
+  [OK]   ch1 IRQ = 00000001
+  [INFO] no-HUM sibling completed in 208 core cycles
+  [OK]   no-HUM sibling waits for miss = 00000001
+  [OK]   SVM stall counted = 00000001
+  [OK]   ch0 IRQ = 00000001
+  [OK]   no-HUM miss resumed data = 00000000
+
+--- Test 5: Sustained ATC-Hit Throughput ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   ch0 IRQ = 00000001
+  [OK]   throughput data = 00000000
+  [INFO] end-to-end: 8192 bytes in 310 cycles = 13 GB/s (slots=128)
+  [INFO] link window: 8192 bytes in 64 cycles = 64 GB/s
+  [OK]   link sustained >= 90% x16 = 00000001
+
+=======================================================
+ [tb_m7] ALL TESTS PASSED (0 errors)
+=======================================================
+```
+
 ---
 
 ## Quickstart & Commands
@@ -540,8 +603,14 @@ make sim-m5
 # Run Milestone M6 stream, P2P & ECC simulation (9 tests)
 make sim-m6
 
+# Lint the 1024-bit wide build
+make lint-1024
+
+# Run Milestone M7 wide straddle, BDP & SVM simulation (5 tests, 1024-bit build)
+make sim-m7
+
 # Run full regression suite (all lint + all simulations)
-make clean && make lint && make lint-if && make sim-csr && make sim-m2 && make sim-m3 && make sim-m4 && make sim-m5 && make sim-m6
+make clean && make lint && make lint-if && make lint-1024 && make sim-csr && make sim-m2 && make sim-m3 && make sim-m4 && make sim-m5 && make sim-m6 && make sim-m7
 
 # Clean generated build and simulation directories
 make clean
@@ -558,7 +627,7 @@ make clean
 - [x] **M4**: RTL: ATS + PASID datapath + 64-entry ATC (device TLB) + invalidation engine + permission check fault isolation
 - [x] **M5**: RTL: PRI page-fault suspend/resume FSM + per-channel fault isolation
 - [x] **M6**: RTL: AXI4-Stream extension + P2P + ECC/error handling
-- [ ] **M7**: RTL: 1024-bit straddle datapath & BDP/SVM latency tuning
+- [x] **M7**: RTL: 1024-bit straddle datapath & BDP/SVM latency tuning
 
 ---
 
@@ -573,5 +642,5 @@ make clean
 | **M4** | Done | [`docs/superpowers/specs/2026-10-23-milestone-m4-ats-pasid-atc-design.md`](docs/superpowers/specs/2026-10-23-milestone-m4-ats-pasid-atc-design.md) | [`docs/superpowers/plans/2026-10-23-milestone-m4-ats-pasid-atc.md`](docs/superpowers/plans/2026-10-23-milestone-m4-ats-pasid-atc.md) | Centralized 64-entry fully-associative ATC device TLB (1-cycle hit path), tag lookup on `{pasid_en, pasid, vpn}`, Translation Agent FSM with request skid buffer issuing ATS requests on miss, physical address replacement (`AT=10b`), single-cycle invalidation engine (CSR + Host IOMMU), permission check and fault abortion with `ERR_ATS_FAIL` (`4'h8`), CDC abort pulse stretcher. |
 | **M5** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md`](docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m5-pri-fault-isolation.md`](docs/superpowers/plans/2026-12-02-milestone-m5-pri-fault-isolation.md) | Fault-context table (64) with whole-channel suspend gating, PRG-index matching, PRI_CTRL timeout, ERR_PRI_FAIL/ERR_PRI_TIMEOUT, ST_SUSPEND reporting |
 | **M6** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m6-stream-p2p-ecc-design.md`](docs/superpowers/specs/2026-12-02-milestone-m6-stream-p2p-ecc-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m6-stream-p2p-ecc.md`](docs/superpowers/plans/2026-12-02-milestone-m6-stream-p2p-ecc.md) | Dual-mode AXI4-Stream device port per channel (`STREAM_CTRL`: TDATA/TKEEP/TLAST/TUSER, AXI-MM idle), P2P BAR window bypass with `no_snoop` and no ATS lookup, per-channel arbiter `ch_block` (releasing a parked burst lock via the `*_d` fallback), SECDED codec package over ATC/PRI-context/reorder SRAMs with one-shot injection, live scrub, `ERR_ECC_UNCORR` abort, `ERR_ST_FRAME` (`4'hC`), CSR P2P/ECC block and CDC event stretchers. |
-| **M7** | Planned | *Pending design phase* | *Pending design phase* | 1024-bit straddle datapath architecture, Bandwidth-Delay Product (BDP) buffer sizing, and SVM end-to-end latency tuning. |
+| **M7** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m7-wide-straddle-bdp-svm-design.md`](docs/superpowers/specs/2026-12-02-milestone-m7-wide-straddle-bdp-svm-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m7-wide-straddle-bdp-svm.md`](docs/superpowers/plans/2026-12-02-milestone-m7-wide-straddle-bdp-svm.md) | Build-switchable 1024-bit PCIe app interface (`+define+DMA_DATA_WIDTH=1024`) with two TLP payload slots per RX beat and per-slot completion metadata, 64 tags/channel, `SLOT_AW` reorder addressing and 64 B commit strobes; `BDP_CTRL/BDP_STATUS` read-credit pipeline (outstanding MRds, stall/peak counters) gating the arbiter; ATC hit-under-miss behind `SVM_CTRL` with `SVM_STATUS` head-of-line stall/served counters. Measured link window 64 GB/s (8192 B in 64 beats) at 500 MHz. |
 

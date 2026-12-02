@@ -91,7 +91,8 @@ module axi_ram #(
                 mem[(int'(w_addr) + i) % MEM_SIZE] <= s_axi_m2s.wdata[8*i +: 8];
               end
             end
-            w_addr <= w_addr + ADDR_WIDTH'(STRB_WIDTH);
+            // AXI beat stride is set by awsize (a 1024-bit bus may carry a 64-byte slot).
+            w_addr <= w_addr + (ADDR_WIDTH'(1) << s_axi_m2s.awsize);
             if (s_axi_m2s.wlast || w_len == 0) begin
               w_state <= W_RESP;
             end else begin
@@ -128,7 +129,7 @@ module axi_ram #(
         end
         R_BURST: begin
           if (s_axi_s2m.rvalid && s_axi_m2s.rready) begin
-            r_addr <= r_addr + ADDR_WIDTH'(STRB_WIDTH);
+            r_addr <= r_addr + (ADDR_WIDTH'(1) << s_axi_m2s.arsize);
             if (r_len == 0) begin
               r_state <= R_IDLE;
             end else begin

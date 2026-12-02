@@ -11,8 +11,18 @@ package dma_pkg;
   // ---------------------------------------------------------------------------
   // Top-level build parameters (see spec §14). Overridable at top module.
   // ---------------------------------------------------------------------------
-  localparam int unsigned DATA_WIDTH    = 512;  // primary x16: 512b@500MHz=256Gb/s >= 252
-                                                // (1024b@~250-300MHz = timing-relief alt)
+  // M7: PCIe app-interface width is a build switch. Default 512 (legacy/line-rate primary);
+  // 1024 selects the wide build: one RX beat carries two 512-bit TLP payload slots.
+`ifndef DMA_DATA_WIDTH
+`define DMA_DATA_WIDTH 512
+`endif
+  localparam int unsigned DATA_WIDTH     = `DMA_DATA_WIDTH; // 512 primary, 1024 wide build
+  localparam int unsigned TLP_BYTES      = 64;  // payload bytes per TLP slot / reorder entry
+  localparam int unsigned TLP_SHIFT      = 6;   // $clog2(TLP_BYTES)
+  localparam int unsigned SLOT_W         = 512; // width of one TLP payload slot
+  localparam int unsigned CPL_SLOTS      = DATA_WIDTH / SLOT_W;   // 1 or 2 completion slots/beat
+  localparam int unsigned BEAT_BYTES     = DATA_WIDTH / 8;        // 64 or 128 bytes/beat
+  localparam int unsigned SLOTS_PER_REQ  = BEAT_BYTES / TLP_BYTES; // 1 or 2 slots per request beat
   localparam bit          STRADDLE_EN   = 1'b1; // multi-TLP/beat pack+de-straddle (line rate)
   localparam int unsigned NUM_RD_CH     = 4;    // HDMA "Read"  = H2C ; up to 16
   localparam int unsigned NUM_WR_CH     = 4;    // HDMA "Write" = C2H ; up to 16
@@ -26,9 +36,11 @@ package dma_pkg;
   localparam int unsigned LEN_W         = 13;    // <=4096 bytes/request (4KB rule)
 
   // M3 Completion Reorder & Tag Allocator Parameters
-  localparam int unsigned TAGS_PER_CH       = 16;   // in-flight MRd tags per channel
-  localparam int unsigned MAX_BURST_BEATS   = 8;    // 512B / 64B = 8 beats max per MRd/MWr
-  localparam int unsigned REORDER_BEATS     = TAGS_PER_CH * MAX_BURST_BEATS; // 128 beats (8KB)
+  localparam int unsigned TAGS_PER_CH       = 64;   // in-flight MRd tags per channel (M7 BDP sizing)
+  localparam int unsigned MAX_BURST_BEATS   = 512 / TLP_BYTES; // 8 TLP slots per 512B segment
+  localparam int unsigned REORDER_BEATS     = TAGS_PER_CH * MAX_BURST_BEATS; // 512 slots (32KB)
+  localparam int unsigned SLOT_AW           = $clog2(REORDER_BEATS); // reorder/slot index width
+  localparam int unsigned BDP_DEFAULT       = NUM_RD_CH * TAGS_PER_CH; // outstanding read beats
   localparam int unsigned CPL_TIMEOUT_LIMIT = 65535;// watchdog cycles before ERR_CPL_TIMEOUT
 
   localparam int unsigned STRB_WIDTH    = DATA_WIDTH/8;
@@ -187,7 +199,9 @@ package dma_pkg;
   typedef struct packed {
     logic                  valid;
     pcie_cpl_meta_t        meta;
-    logic [DATA_WIDTH-1:0] rdata;
+    logic [DATA_WIDTH-1:0] rdata;   // wide build: [SLOT_W-1:0]=slot0, [DATA_WIDTH-1:SLOT_W]=slot1
+    logic                  slot1_valid; // M7: second TLP payload slot present in rdata
+    pcie_cpl_meta_t        meta1;       // M7: slot1 metadata (same tag/channel as slot0)
   } pcie_cpl_bus_t;
 
   // ---- PRI fault context (M5): one parked request awaiting host page-in ----
