@@ -1,720 +1,478 @@
-# PCIe Gen4 HDMA-Native Scatter-Gather DMA Engine
+# PCIe Gen4 IP-Agnostic Scatter-Gather DMA Engine
 
-A high-performance, synthesizable SystemVerilog PCIe Gen4 x16 Scatter-Gather DMA Engine Endpoint core. Built with an **IP-agnostic, vendor-neutral native PCIe transaction architecture**, portable to open simulation environments and standard PCIe controllers (including optional shims for Synopsys DesignWare DWC PCIe Gen4).
+A synthesizable SystemVerilog-2012 PCIe endpoint DMA core. It presents a vendor-neutral
+PCIe requester/completion interface on the host side, multi-channel scatter-gather movers
+on the device side (AXI4-MM first-class, AXI4-Stream as a mode), and a full Shared Virtual
+Memory path: ATS address translation, PASID tagging, a 64-entry device TLB (ATC), and PRI
+page-fault suspend/resume.
 
-Designed to achieve PCIe Gen4 x16 line rate (~252 Gb/s / 31.5 GB/s TLP per direction, full-duplex) using a **512-bit primary datapath @ ~500 MHz** with TLP straddle packing/unpacking, and providing an optional 1024-bit @ 250–300 MHz timing-relief configuration.
+The register and descriptor ABI follows the HDMA-native model used by the Linux
+`dw-edma`/`dw-hdma` driver, with non-standard extensions placed in a separate BAR0 region so
+a stock driver ignores them.
 
-Maintains Linux `dmaengine` compatibility via an **eDMA/HDMA-compatible register and descriptor ABI** (`dw-edma`/`dw-hdma`), augmented with:
-- **Full Shared Virtual Memory (SVM)**: ATS (Address Translation Services) + PASID + PRI (Page Request Interface) with 64-entry on-chip Address Translation Cache (ATC) and per-channel fault isolation.
-- **Dual-Mode Device Datapath**: First-class **AXI4-MM** (for local DDR/HBM) alongside an **AXI4-Stream** streaming mode extension via a lightweight mode register bit.
-- **Advanced Scatter-Gather Descriptor Engine**: Autonomous hardware linked-list fetching, non-contiguous jump links (`LLP=1`), ring buffer cyclic mode (`TCB=1`), and out-of-order completion reassembly.
+## Features
 
----
+- **Channels**: 4 H2C ("Read" engine, host → device) + 4 C2H ("Write" engine, device → host).
+  Register mode and HDMA-style linked-list scatter-gather, including link elements and cyclic
+  rings with cycle-bit ownership.
+- **Datapath**: build-selectable PCIe application width, 512 bit (default) or 1024 bit
+  (`-DDMA_DATA_WIDTH=1024`). One 64 B TLP payload slot per reorder entry; the wide build
+  carries two slots per completion beat.
+- **Read completion engine**: 64 tags per read channel, 512-slot (32 KB) per-channel reorder
+  buffer, out-of-order and RCB-split completion reassembly, in-order device writes.
+- **4 KB rule**: every host request is segmented so it never crosses a 4 KB boundary.
+- **SVM**: ATS Translation Agent with a 64-entry fully-associative ATC
+  (`{PASID_EN, PASID, VPN}` tags, permission checks), PASID datapath per channel,
+  software- and host-initiated invalidation, and a PRI engine with 64 fault contexts that
+  parks a faulting channel (`ST_SUSPEND`) while sibling channels continue.
+- **P2P window**: configurable address window that bypasses ATS (with a per-window
+  `no_snoop` policy) for peer-to-peer traffic.
+- **ECC**: SECDED-protected ATC, PRI context and reorder memories, single-bit correction with
+  scrubbing, double-bit detection, counters and injection hooks.
+- **Flow control**: Bandwidth-Delay-Product credit limit on outstanding host reads, and ATC
+  hit-under-miss so hits proceed while a miss waits for its translation.
+- **Streaming**: per-channel AXI4-Stream master (H2C) and slave (C2H) with `tkeep`/`tlast`
+  framing and `tuser` seed.
+- **Interrupts**: per-channel done/abort pending bits, W1C clears, MSI address/data outputs
+  (the watermark pending bit and MSI address slot exist, but no watermark event source).
 
-## Architecture Overview
+## Block Diagram
 
 ```
-             Native Host / PCIe Controller / Open BFM
-                                 │▲
-                                 ││ Vendor-Neutral PCIe Transaction Bus
-                                 ││ (pcie_req_bus_t / pcie_cpl_bus_t)
-  ┌──────────────────────────────┼┼─────────────────────────────────────────────┐
-  │ DMA Core (dma_top — IP-Agnostic)                                            │
-  │                    ┌─────────▼┴─────────┐   BAR0 APB Completer Port         │
-  │                    │     csr_block      │◄─────────────────────────         │
-  │                    │     (BAR0 APB)     │                                   │
-  │                    └─────────┬──────────┘                                   │
-  │         Channel Ctrl / Status│                                              │
-  │                              │                                              │
-  │                    ┌─────────▼──────────┐   ats_up / ats_dn                 │
-  │                    │   ats_pri_subsys   │◄────────────────────────► Host    │
-  │                    │ (64-entry ATC TLB  │                           IOMMU   │
-  │                    │  + ATS Trans Agent)│                                   │
-  │                    └─────────▲──────────┘                                   │
-  │                              │ Translated Req / Cpl (AT=10b)                │
-  │                    ┌─────────┴──────────┐                                   │
-  │                    │    chan_arbiter    │ (Weighted Round-Robin QoS Arbiter │
-  │                    │                    │  + Tag Completion Demux)          │
-  │                    └───▲────────────▲───┘                                   │
-  │                        │            │                                       │
-  │          ┌─────────────┴──┐      ┌──┴─────────────┐                         │
-  │          │  dma_channel 0 │  ..  │  dma_channel 7 │                         │
-  │          │  (Read / H2C)  │      │  (Write / C2H) │                         │
-  │          │  - Reg / LL SG │      │  - Reg / LL SG │                         │
-  │          │  - Reorder Buf │      │  - AXI4-MM Rd  │                         │
-  │          └─────────────┬──┘      └──┬─────────────┘                         │
-  └────────────────────────┼────────────┼───────────────────────────────────────┘
-                           ▼            ▼
-                    AXI4-MM / AXIS (Device Logic / DDR / Accelerators)
+   PCIe host
+   host_req (MRd/MWr)      host_cpl (CplD)            s_apb (BAR0)
+         ^                       |                        |
+         |                       v                        v
+   +-----+-----------------------+--+          +-----------------------------+
+   |         ats_pri_subsys           |<---------|  csr_block                  |
+   |  ATC: 64-entry fully associative |  config  |  BAR0 CSRs, W1C IRQs,       |
+   |  ATS agent FSM (skid buffer)     |          |  MSI addr/data, capability  |
+   |  PRI engine: 64 fault contexts   |          +-----------------------------+
+   |  P2P window, ECC SECDED taps     |
+   +----------------+-----------------+
+                    ^  req
+                    |  cpl
+                    v
+   +----------------+-----------------+
+   |          chan_arbiter            |
+   |  credit-based WRR request mux    |
+   |  multi-beat burst lock           |
+   |  completion demux by tag[9:7]    |
+   +----------------+-----------------+
+                    ^
+          +---------+---------+
+          |                   |
+   +------+------+     +------+------+
+   | rd_ch[0..3] |     | wr_ch[0..3] |
+   |     H2C     |     |     C2H     |
+   | SG/reg FSM  |     | SG/reg FSM  |
+   | tags+reorder|     | AXI read    |
+   +------+------+     +------+------+
+          |                   |
+          v                   v
+   dev_mm_m2s (AW/W)     dev_mm_m2s (AR)
+   dev_mm_s2m (B)        dev_mm_s2m (R)
+   dev_st_o (stream)     dev_st_i (stream, C2H)
 ```
 
-### Key Subsystems
+Requests flow channel → arbiter → ATS/PRI subsystem → host. Completions return
+host → subsystem → arbiter → the requesting channel. The device-port arrows show the request
+direction; each AXI/stream port also carries its response/backpressure signals. In stream mode
+(`CHn_STREAM_CTRL.mode=1`) the device port of that channel is the AXI4-Stream interface
+instead of AXI4-MM.
 
-1. **IP-Agnostic Top-Level Core (`dma_top`)**: Exposes clean, vendor-neutral PCIe transaction buses (`pcie_req_bus_t` master for reads/writes, `pcie_cpl_bus_t` slave for inbound completions), dedicated ATS request/response ports (`ats_up` / `ats_dn`), and a BAR0 APB slave interface. Fully decoupled from proprietary controller wrappers.
-2. **CSR Register Block (`csr_block`)**: Implements the BAR0 HDMA register layout (common region, per-channel registers for 8 channels, vendor extension region for ATS/PRI/Stream/PASID). Zero-wait APB slave with W1C interrupt handling, ATS control, ATC invalidation triggers, and hit/miss status counters.
-3. **Multi-Channel Engines (`dma_channel`)**: 8 parallel channels (4 H2C Read, 4 C2H Write):
-   - **Register Mode**: Direct host-programmed buffer transfers with automatic 4KB page segmentation.
-   - **Scatter-Gather Linked-List Mode**: Autonomous hardware descriptor fetching (`dma_desc_t`), non-contiguous link jumps (`LLP=1`), cyclic ring mode (`TCB=1`), and flexible interrupt triggers (`LIE=1`, `RIE=1`).
-   - **Completion Reassembly**: Integrated tag-managed Reorder Buffer (ROB) supporting RCB-split (64B/128B) and out-of-order PCIe completion packets.
-4. **Weighted Round-Robin Arbiter (`chan_arbiter`)**:
-   - Deficit-weighted / round-robin request arbitration across all 8 active channels with burst locking to guarantee atomicity of multi-beat writes.
-   - Channel QoS weights configurable via CSR (`0x0040 + ch*0x100`).
-   - Tag-based completion demultiplexer routing inbound PCIe completions to matching channels via tag slicing (`tag[9:7]`).
-5. **ATS / PRI Subsystem (`ats_pri_subsys`)**:
-   - **64-Entry ATC (Device TLB)**: Centralized fully-associative cache with 1-cycle hit lookup on `{pasid_en, pasid, vpn}`.
-   - **ATS Translation Agent**: Request skid buffer and FSM issuing PCIe ATS Translation Requests on cache misses, filling the ATC upon response, and substituting physical addresses (`AT=10b`).
-   - **Invalidation Engine**: Single-cycle invalidation supporting software CSR flushes (`0x9304`) and host IOMMU messages across global, per-PASID, and per-VPN scopes.
-   - **Permission Enforcement & Fault Abortion**: Validates read/write permissions, sinking faulted beats without bus lockup and reporting `ERR_ATS_FAIL` (`4'h8`).
-6. **PCIe Application Adapter (`dwc_paa`)**: Standalone, modular wrapper translating vendor-neutral PCIe transaction buses to Synopsys DWC raw TLPs and MSI-X vectors.
+## Architecture
 
----
+### Clocking and resets
 
-## Repository Structure
+| Domain | Port | Typical use |
+|---|---|---|
+| Datapath | `core_clk` / `core_rst_n` | Channel engines, arbiter, ATS/PRI, host transaction buses |
+| Register access | `csr_clk` / `csr_rst_n` | APB BAR0 slave |
+| Device AXI | `axi_clk` / `axi_rst_n` | Reserved for a device-side clock bridge |
+
+The CSR block runs on `csr_clk`; event pulses into and out of it are stretched so a
+100 MHz register clock observes events generated in the `core_clk` domain. The current RTL
+drives the device-side AXI4-MM and AXI4-Stream ports from the `core_clk` domain; `axi_clk`
+is provisioned for a separate device clock, but no CDC FIFO is instantiated yet (see
+*Known limitations*).
+
+### Request path
+
+1. A channel builds a PCIe request (`pcie_req_t`: read/write, address, byte length, tag,
+   PASID, AT, TC, no-snoop, relaxed ordering, first/last byte enables) and hands it to the
+   arbiter.
+2. `chan_arbiter` selects a channel with credit-based weighted round robin (per-channel `QOS`
+   weight) and holds a multi-beat burst lock so one channel's request beats are not
+   interleaved with another's.
+3. `ats_pri_subsys` performs the ATC lookup on `{PASID_EN, PASID, VPN}`. A hit checks read or
+   write permission and forwards the translated physical address with `AT=10b`. A miss
+   issues an ATS Translation Request and parks the request in a skid buffer; the translated
+   response fills the ATC and releases the request. Permission failures and hard translation
+   failures abort the channel with `ERR_ATS_FAIL`.
+4. A `non_present` translation raises a PRI page request. The channel is parked
+   (`ST_SUSPEND`) and its arbiter slot is blocked; other channels keep running. A successful
+   page-request response retries translation; failure or timeout aborts with
+   `ERR_PRI_FAIL` / `ERR_PRI_TIMEOUT`.
+5. P2P window hits bypass ATS entirely (translation is physical already) and can force
+   `no_snoop`.
+
+### Read (H2C) completion path
+
+Each read channel allocates a 10-bit tag for data (`{channel[2:0], 1'b0, slot[5:0]}`);
+descriptor fetches use the reserved sub-tag `7'h7F`. Incoming
+completion beats are demultiplexed by `tag[9:7]`, written into the reorder memory, and
+tracked per tag with `byte_count`/`lower_addr`/`last`. The commit engine walks tags in
+allocation order and issues device-side AXI writes (or stream beats) in order, so
+out-of-order and RCB-split completions reassemble without host-visible reordering.
+
+The wide build receives two 64 B TLP payload slots per completion beat and commits two
+reorder slots per device beat (paired ECC, one completion accounting update per beat).
+
+### 4 KB segmentation
+
+A host request never crosses a 4 KB boundary. `LEN_W = 13` caps a single request at 4096
+bytes, and each channel splits its remaining byte count at page boundaries. This keeps ATS
+translations single-page and matches PCIe completer rules.
+
+### Device datapath
+
+- H2C channels write received data to the device with `awsize`/`wstrb` sized to the build
+  beat (64 B at 512 bit, 128 B at 1024 bit), or emit AXI4-Stream beats in stream mode.
+- C2H channels fetch from the device with AXI reads (`arsize` = build beat) into an 8-entry
+  beat FIFO and emit host MWr beats with `wlast` on the final beat of the segment.
+- Per-channel AXI and stream ports are separate arrays; a channel uses exactly one of them
+  according to its mode bit.
+
+### ECC
+
+`ecc_secded_pkg.sv` provides SECDED encode/decode and width adapters. ECC is checked over the
+ATC, PRI fault-context table and reorder memory. Single-bit errors are corrected and the
+entry is scrubbed; double-bit errors abort the affected channel with `ERR_ECC_UNCORR`.
+`ECC_CTRL` can arm a one-shot single- or double-bit injection on a selected memory.
+
+## Interface
+
+### Top-level ports (`rtl/dma_top.sv`)
+
+| Group | Signals | Description |
+|---|---|---|
+| Clocks/resets | `core_clk`, `core_rst_n`, `axi_clk`, `axi_rst_n`, `csr_clk`, `csr_rst_n` | See *Clocking and resets* |
+| PCIe requests | `host_req`, `host_req_ready` | `pcie_req_bus_t` requester; valid/ready per beat |
+| PCIe completions | `host_cpl`, `host_cpl_ready` | `pcie_cpl_bus_t`; metadata plus data slots |
+| CSR | `s_apb_*` | 20-bit address, 32-bit data APB slave (BAR0 view ≤ 1 MB) |
+| Device AXI-MM | `dev_mm_m2s[NUM_CH]`, `dev_mm_s2m[NUM_CH]` | One master port per channel |
+| Device stream | `dev_st_o[NUM_CH]`, `dev_st_o_ready`, `dev_st_i`, `dev_st_i_ready` | Per-channel AXI4-Stream |
+| Interrupts | `ch_irq[NUM_CH]`, `ch_msi[NUM_CH]` | Level IRQ per channel; MSI address/data |
+| ATS/PRI | `ats_up`, `ats_dn` | Translation/page-request/invalidation exchange with the host IOMMU |
+
+`pcie_req_bus_t`, `pcie_cpl_bus_t`, `axi_mm_*_t`, `axis_data_t`, `ats_pri_up_t` and
+`ats_pri_dn_t` are defined in `rtl/dma_pkg.sv` and documented in
+`docs/m1_paa_contract.md` and `docs/dma_architecture_spec.md`.
+
+## Configuration
+
+Build-time parameters are in `rtl/dma_pkg.sv`.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `DMA_DATA_WIDTH` | 512 | PCIe application width; 1024 selects the wide build |
+| `TLP_BYTES` / `SLOT_W` | 64 / 512 | Bytes per TLP payload slot; slot width |
+| `CPL_SLOTS` | `DATA_WIDTH/512` | 1 or 2 completion slots per beat |
+| `BEAT_BYTES` | `DATA_WIDTH/8` | Device AXI/stream bytes per beat |
+| `NUM_RD_CH` / `NUM_WR_CH` | 4 / 4 | H2C / C2H channels |
+| `TAG_W` | 10 | Tag width; `tag[9:7]` selects the channel |
+| `TAGS_PER_CH` | 64 | In-flight read requests per channel |
+| `MAX_BURST_BEATS` | 8 | TLP slots per 512 B segment |
+| `REORDER_BEATS` | 512 | Reorder entries per active read channel (32 KB) |
+| `REORDER_BYTES` | 64 KB | Declared reorder window (entry count governs allocation) |
+| `BDP_DEFAULT` | `NUM_RD_CH × TAGS_PER_CH` | Default outstanding-read credit depth |
+| `ATC_ENTRIES` | 64 | Device TLB entries |
+| `PRI_CONTEXTS` | 64 | Page-fault contexts |
+| `LEN_W` | 13 | Max request length (4096 B) |
+
+Capability bits are reported in `CAPABILITIES`/`EXT_CAP`: AXIS, ATS, PASID, PRI, P2P, ECC,
+channel counts, and the active `DATA_WIDTH`.
+
+## Register Map (BAR0)
+
+```text
+0x0000  Common region
+0x1000  H2C (RD) channels, 0x200 stride:  base = 0x1000 + n*0x200
+0x5000  C2H (WR) channels, 0x200 stride:  base = 0x5000 + n*0x200
+0x9000  Vendor extension region
+```
+
+### Common region
+
+| Offset | Name | Access | Contents |
+|---|---|---|---|
+| `0x000` | `ID_VERSION` | RO | `0x444D_0100` ("DM", v1.0) |
+| `0x004` | `CAPABILITIES` | RO | bits 0–5: AXIS/ATS/PASID/PRI/P2P/ECC; `[11:8]` RD ch; `[15:12]` WR ch; `[31:16]` DATA_WIDTH |
+| `0x008` | `RD_ENGINE_EN` | RW | bit 0 enable H2C engine |
+| `0x00C` | `WR_ENGINE_EN` | RW | bit 0 enable C2H engine |
+| `0x010` | `RD_INT_STATUS` | RO | per-channel pending (done/abort/watermark) |
+| `0x014` | `RD_INT_CLEAR` | W1C | clear per-channel |
+| `0x018` | `WR_INT_STATUS` | RO | as above for C2H |
+| `0x01C` | `WR_INT_CLEAR` | W1C | clear per-channel |
+| `0x020` | `RD_ERR_STATUS` | RO | per-channel error present |
+| `0x024` | `WR_ERR_STATUS` | RO | per-channel error present |
+| `0x028` | `SOFT_RESET` | RW | bit 0 self-clearing soft-reset pulse (not yet consumed) |
+
+### Per-channel block (identical layout for both directions)
+
+| Offset | Name | Access | Contents |
+|---|---|---|---|
+| `0x00` | `CH_EN` | RW | bit 0 channel enable |
+| `0x04` | `DOORBELL` | WO | write bit 0 to launch |
+| `0x08` | `PREFETCH` | RW | descriptor prefetch depth (stored) |
+| `0x0C` | `HANDSHAKE` | RW | hardware handshake mode (stored) |
+| `0x10`/`0x14` | `LLP_LO`/`LLP_HI` | RW | linked-list head pointer |
+| `0x18` | `CYCLE_SYNC` | RW | initial cycle bit (stored; cyclic phase starts from the element `CB`) |
+| `0x1C` | `TRANSFER_SIZE` | RW | register-mode byte count |
+| `0x20`–`0x2C` | `SAR_LO`/`SAR_HI`/`DAR_LO`/`DAR_HI` | RW | register-mode source/destination |
+| `0x30` | `WATERMARK_EN` | RW | mid-transfer watermark IRQ enable (no event source yet) |
+| `0x34` | `CONTROL1` | RW | bit 0 `CB`, bit 1 `TCB`, bit 2 `LLE`, bit 3 `CCS`, bit 4 `LIE`, bit 5 `RIE`, bit 8 `RO`, bit 9 `NS`, bits 12:10 `TC` |
+| `0x38` | `FUNC_NUM` | RW | PCIe function number |
+| `0x3C` | `QOS` | RW | arbiter weight (4 bits) |
+| `0x40` | `CH_STATUS` | RO | `[1:0]` state, `[7:4]` error code |
+| `0x44`/`0x48` | `XFERRED_LO`/`XFERRED_HI` | RO | bytes moved |
+| `0x50` | `INT_SETUP` | RW | interrupt configuration (stored) |
+| `0x54` | `INT_CLEAR` | W1C | bit 0 done, bit 1 abort, bit 2 watermark |
+| `0x58` | `INT_STATUS` | RO | same bit positions as `INT_CLEAR` |
+| `0x60`–`0x78` | `MSI_*` | RW | MSI addresses for stop/watermark/abort and message data |
+
+Channel states: `0` idle, `1` fetching descriptors, `2` running, `3` suspended on a page
+fault, `4` stopped, `5` error.
+
+Error codes (`CH_STATUS.err`, sticky per channel):
+
+| Code | Name | Code | Name |
+|---|---|---|---|
+| `0x0` | `ERR_NONE` | `0x7` | `ERR_ECC_UNCORR` |
+| `0x1` | `ERR_LL_FETCH` | `0x8` | `ERR_ATS_FAIL` |
+| `0x2` | `ERR_LL_FORMAT` | `0x9` | `ERR_PRI_FAIL` |
+| `0x3` | `ERR_CPL_TIMEOUT` | `0xA` | `ERR_PRI_TIMEOUT` |
+| `0x4` | `ERR_CPL_UR` | `0xB` | `ERR_4KB_VIOL` |
+| `0x5` | `ERR_CPL_CA` | `0xC` | `ERR_ST_FRAME` |
+| `0x6` | `ERR_POISONED` | | |
+
+### Vendor extension region
+
+| Offset | Name | Access | Contents |
+|---|---|---|---|
+| `0x000` | `EXT_ID` | RO | `0x4558_5401` ("EXT", v1) |
+| `0x004` | `EXT_CAP` | RO | same capability word as `CAPABILITIES` |
+| `0x010` + n·4 | `RD_CHn_STREAM_CTRL` | RW | bit 0 mode (0 = MM, 1 = stream), `[31:16]` TUSER seed |
+| `0x090` + n·4 | `WR_CHn_STREAM_CTRL` | RW | same for C2H |
+| `0x110` + n·8 | `RD_CHn_PASID` | RW | `[19:0]` PASID, bit 20 enable, bit 21 privileged |
+| `0x210` + n·8 | `WR_CHn_PASID` | RW | same for C2H |
+| `0x300` | `ATS_CTRL` | RW | bit 0 ATS enable |
+| `0x304` | `ATC_INVAL` | RW | bit 0 trigger, bit 1 global, bit 2 PASID-all, `[19:4]` PASID, `[31:20]` VPN (= address[23:12]) |
+| `0x308` | `ATC_STATUS` | RO | `[31:16]` misses, `[15:0]` hits |
+| `0x310` | `PRI_CTRL` | RW | bit 0 enable, bit 1 timeout enable, `[15:8]` timeout cycles |
+| `0x314` | `PRI_STATUS` | RO | `[31:16]` page requests issued, `[15:8]` last PRG code, `[7:0]` active contexts |
+| `0x320` | `P2P_CTRL` | RW | bit 0 window enable, bit 1 bypass ATS, bit 2 force no-snoop |
+| `0x324`/`0x328` | `P2P_BASE_LO`/`HI` | RW | window base address |
+| `0x32C`/`0x330` | `P2P_LIMIT_LO`/`HI` | RW | window limit (exclusive) |
+| `0x334` | `P2P_STATUS` | RO | `[16]` enable, `[15:0]` window hit count |
+| `0x338` | `ECC_CTRL` | RW | bit 0 check enable, bit 1 inject arm, bit 2 severity (0 single, 1 double), `[4:3]` target (0 ATC, 1 PRI context, 2 reorder) |
+| `0x33C` | `ECC_STATUS` | RO/W1C | `[31:16]` corrected count, bit 1 corrected sticky, bit 0 uncorrected sticky |
+| `0x340` | `BDP_CTRL` | RW | bit 16 credit limit enable, `[15:0]` depth (0 = unlimited) |
+| `0x344` | `BDP_STATUS` | RO | `[31:16]` peak outstanding reads, `[15:0]` stall cycles |
+| `0x348` | `SVM_CTRL` | RW | bit 0 ATC hit-under-miss enable |
+| `0x34C` | `SVM_STATUS` | RO | `[31:16]` hits served during a miss, `[15:0]` head-of-line stall cycles |
+
+Register offsets and bit positions are HDMA-compatible by design; the `⚑RECONCILE` notes in
+`docs/m1_register_map.md` list the fields to lock against the DWC PCIe databook and the target
+kernel's `dw-hdma-v0-regs.h` before silicon integration.
+
+## Descriptor ABI
+
+Linked-list elements are 24 bytes (6 little-endian DWORDs), defined by `hdma_elem_t`:
+
+| DWORD | Offset | Field |
+|---|---|---|
+| 0 | `0x00` | `control` |
+| 1 | `0x04` | `size` (bytes) |
+| 2/3 | `0x08`/`0x0C` | `sar_lo`/`sar_hi` |
+| 4/5 | `0x10`/`0x14` | `dar_lo`/`dar_hi` |
+
+H2C: `SAR` = host/IOVA source, `DAR` = device destination. C2H: `SAR` = device source,
+`DAR` = host/IOVA destination. In stream mode the device-side address is ignored.
+
+`control` bits: 0 `CB` (cycle bit), 1 `TCB` (toggle cycle bit), 2 `LLP` (this element is a
+link element; `SAR_LO`/`SAR_HI` hold the next chunk pointer), 3 `LIE` (done IRQ after this
+element), 4 `RIE` (remote interrupt). Software writes an element and flips `CB` last; the
+engine consumes elements whose `CB` matches its expected phase. Cyclic mode reuses a ring and
+toggles the phase on `TCB`.
+
+See `docs/m1_descriptor_abi.md` for the complete layout and driver mapping.
+
+## Repository Layout
 
 ```
 .
-├── Makefile                     # Lint, build, and simulation automation
-├── README.md                    # Project documentation, architecture, and verification report
-├── docs/                        # Architecture & interface specifications
-│   ├── dma_architecture_spec.md # Top-level architecture specification (v0.4)
-│   ├── m1_descriptor_abi.md     # HDMA linked-list descriptor memory format
-│   ├── m1_register_map.md       # BAR0 register map (HDMA-native + vendor extension)
-│   ├── m1_paa_contract.md       # DWC PCIe Application Adapter signal mapping
-│   ├── m1_ats_pri_microspec.md  # ATS/PASID/PRI micro-architecture & FSMs
-│   └── superpowers/             # Design specs and implementation plans
-│       ├── specs/               # Milestone M3–M8 design specifications
-│       └── plans/               # Task-by-task executable implementation plans
+├── Makefile                      # Lint, simulation and synthesis-check targets
+├── README.md
+├── LICENSE
+├── docs/
+│   ├── dma_architecture_spec.md  # Architecture and requirements
+│   ├── m1_ats_pri_microspec.md   # ATS/PRI micro-architecture and FSMs
+│   ├── m1_descriptor_abi.md      # Descriptor memory format
+│   ├── m1_paa_contract.md        # PCIe application-adapter signal contract
+│   ├── m1_register_map.md        # BAR0 register map
+│   └── superpowers/
+│       ├── specs/                # Dated design specifications
+│       └── plans/                # Dated implementation plans
 ├── rtl/
-│   ├── dma_pkg.sv               # Parameters, enums, structs, and synthesizable bus types
-│   ├── dma_top.sv               # Top-level IP-agnostic integration module
-│   ├── blocks/                  # Core subsystem blocks
-│   │   ├── csr_block.sv         # BAR0 APB slave register file & ATS/ATC CSR interface
-│   │   ├── dma_channel.sv       # Channel engine (Reg-mode, SG linked-list, Reorder Buffer)
-│   │   ├── chan_arbiter.sv      # WRR request arbiter & tag-sliced completion demux
-│   │   ├── ats_pri_subsys.sv    # 64-entry ATC device TLB & ATS Translation Agent FSM
-│   │   ├── ecc_secded_pkg.sv    # SECDED codec package (encode/decode + width adapters)
-│   │   └── dwc_paa.sv           # Synopsys DWC adapter shim (standalone/optional)
-│   └── if/                      # SystemVerilog interface contracts
-│       ├── pcie_req_if.sv       # Vendor-neutral PCIe requester/completion interface
-│       ├── ats_pri_if.sv        # ATS/PRI message exchange interface
-│       ├── axi4_if.sv           # AXI4-MM master/slave interface
-│       ├── axi4s_if.sv          # AXI4-Stream interface
-│       └── csr_apb_if.sv        # APB control interface
+│   ├── dma_pkg.sv                # Parameters, enums, structs, bus types
+│   ├── dma_top.sv                # Top-level integration
+│   ├── blocks/
+│   │   ├── dma_channel.sv        # H2C/C2H movers, descriptor FSM, reorder, stream mode
+│   │   ├── chan_arbiter.sv       # WRR request arbiter and completion demux
+│   │   ├── ats_pri_subsys.sv     # ATC, ATS agent, PRI engine, P2P window, ECC taps
+│   │   ├── csr_block.sv          # BAR0 APB register file
+│   │   ├── ecc_secded_pkg.sv     # SECDED codec and width adapters
+│   │   └── dwc_paa.sv            # DWC application-adapter shim (structural stub)
+│   └── if/                       # SystemVerilog interface contracts
+│       ├── pcie_req_if.sv
+│       ├── ats_pri_if.sv
+│       ├── axi4_if.sv
+│       ├── axi4s_if.sv
+│       └── csr_apb_if.sv
 └── sim/
-    ├── dma.f                    # Compile filelist
-    ├── lint_top.sv              # Top module elaborating all SV interfaces
-    ├── axi_ram.sv               # Behavioral parameterized AXI4-MM slave RAM model
-    ├── tb_csr.sv                # Self-checking APB testbench for csr_block
-    ├── tb_m2.sv                 # Milestone M2 end-to-end directed testbench (7 tests)
-    ├── tb_m3.sv                 # Milestone M3 linked-list & multi-channel testbench (7 tests)
-    ├── tb_m4.sv                 # Milestone M4 ATS, PASID datapath & ATC testbench (7 tests)
-    ├── tb_m5.sv                 # Milestone M5 PRI suspend/resume & isolation testbench (7 tests)
-    ├── tb_m6.sv                 # Milestone M6 stream, P2P & ECC testbench (9 tests)
-    ├── tb_m7.sv                 # Milestone M7 wide straddle, BDP & SVM testbench (5 tests)
-    └── tb_m8.sv                 # Milestone M8 wide device-side datapath testbench (7 tests)
+    ├── dma.f                     # Interface/package filelist for lint
+    ├── lint_top.sv               # Top module elaborating all interfaces
+    ├── axi_ram.sv                # Behavioral parameterized AXI4-MM slave RAM
+    ├── tb_csr.sv                 # APB register-file checks
+    ├── tb_m2.sv                  # Register mode, segmentation, full duplex (7 tests)
+    ├── tb_m3.sv                  # Linked list, cyclic rings, reorder, QoS (7 tests)
+    ├── tb_m4.sv                  # ATS/ATC/PASID/invalidation/permissions (7 tests)
+    ├── tb_m5.sv                  # PRI suspend/resume and isolation (7 tests)
+    ├── tb_m6.sv                  # Stream, P2P, ECC, parked-burst isolation (9 tests)
+    ├── tb_m7.sv                  # Wide straddle, BDP, hit-under-miss (5 tests)
+    └── tb_m8.sv                  # Wide device datapath and line rate (7 tests)
 ```
 
----
+## Requirements
 
-## Codebase Analysis & Verification Summary
+| Tool | Version | Purpose |
+|---|---|---|
+| Verilator | ≥ 5.020 (developed with 5.054) | Lint and cycle-accurate simulation |
+| C++14 compiler (GCC/Clang) | any recent | Compiles Verilator output |
+| GNU Make | any | Build targets |
+| sv2v + Yosys | optional | `make synth-csr` register-block synthesis check |
 
-### Milestone 4 Status (Completed)
-- **64-Entry ATC (Device TLB) (`rtl/blocks/ats_pri_subsys.sv`)**:
-  - Centralized, fully associative cache holding `{valid, pasid_en, pasid, vpn, ppn, r_perm, w_perm, priv}`.
-  - Zero-penalty 1-cycle hit path translating untranslated virtual addresses to physical pages with `AT=10b`.
-  - FIFO / first-invalid slot replacement policy.
-- **ATS Translation Agent FSM & Skid Buffer**:
-  - Handles cache misses by latching untranslated PCIe requests into an internal skid buffer.
-  - Emits PCIe ATS Translation Requests (`ats_req_*`) with PASID context over `ats_pri_if` to the host IOMMU.
-  - On translation response completion (`ats_rsp_*`), writes new page translations into the ATC and resumes pipeline emission.
-- **Invalidation Engine**:
-  - Single-cycle invalidation supporting both software CSR writes (`0x9304`) and host IOMMU invalidation messages (`ats_dn.inval_*`).
-  - Supports global invalidation, per-PASID invalidation, and targeted `{PASID, VPN}` entry flush.
-  - Prioritized over translation fills to prevent race conditions with stale mappings.
-- **Permission Checking & Fault Abortion**:
-  - Checks read and write permissions on cache hits and translation responses.
-  - Aborts faulting channels with `ERR_ATS_FAIL` (`4'h8`), triggering per-channel abort IRQ and group write abort status.
-  - Automatically drains/sinks faulted multi-beat write bursts to prevent PCIe bus corruption or deadlock.
-- **Directed Verification Suite (`sim/tb_m4.sv`)**:
-  - Integrated with open Root Complex BFM and behavioral IOMMU page table model.
-  - 7 directed tests verifying: ATS disabled passthrough, miss/fill flow, hit streaming, translated MWr with PASID, multi-channel PASID isolation, invalidation flushes, and permission fault abortion.
+No other simulation framework is required. The RTL is plain SystemVerilog-2012 with
+`always_ff`/`always_comb`, packed structs and generate loops; it does not depend on
+Verilator-specific constructs.
 
-### Milestone 3 Status (Completed)
-- **Scatter-Gather Linked-List Descriptor Engine (`rtl/blocks/dma_channel.sv`)**:
-  - Autonomous hardware descriptor fetch FSM fetching 24-byte HDMA descriptor structures (`dma_desc_t`).
-  - Supports non-contiguous chained lists using link descriptors (`LLP=1`).
-  - Cyclic ring buffer mode (`TCB=1`) with cycle-bit toggle detection for continuous streaming.
-  - Element-level interrupt controls (`LIE=1`, `RIE=1`) and descriptor status writeback.
-- **Completion Reorder Buffer (ROB)**:
-  - Handles out-of-order and RCB-split (64B / 128B) completions from PCIe.
-  - Reassembles multi-beat packets in-order before committing write beats to the device-side AXI4-MM bus.
-- **Weighted Round-Robin (WRR) Request Arbiter (`rtl/blocks/chan_arbiter.sv`)**:
-  - Scaled to 8 concurrent channels (4 H2C Read, 4 C2H Write).
-  - Deficit-weighted arbitration with runtime-configurable weights (1 to 16) per channel.
-  - Tag completion demuxing with tag slicing (`tag[9:7]`) routing completions accurately to originating channels.
-- **Directed Verification Suite (`sim/tb_m3.sv`)**:
-  - 7 directed tests covering contiguous linked-lists, jump links, cyclic ring buffers, out-of-order completion reassembly, C2H linked-lists, 8-channel concurrent operations, and WRR QoS weights.
-
-### Milestone 2 Status (Completed)
-- **IP-Agnostic Core Top (`rtl/dma_top.sv`)**: Decoupled from proprietary controller wrappers; core directly surfaces standard vendor-neutral PCIe transaction buses (`pcie_req_bus_t` master and `pcie_cpl_bus_t` slave) and an APB completer port for BAR0 CSR access.
-- **Register-Mode Channel Data Movers (`rtl/blocks/dma_channel.sv`)**:
-  - **Read Channel (H2C)**: Outbound PCIe memory reads, inbound completion reassembly, and streaming AXI4-MM writes.
-  - **Write Channel (C2H)**: Device-side AXI4-MM reads, skid buffering, and outbound PCIe posted memory writes (`MWR64`).
-  - **4KB Page Boundary Segmentation**: Dynamic hardware splitting of transfers crossing 4KB boundaries into legal PCIe requests.
-- **Directed Verification Suite (`sim/tb_m2.sv`)**: 7 directed test cases covering register accesses, single- and multi-beat bursts, 4KB page segmentation, and full-duplex operation.
-
-### Milestone 1 Status (Completed)
-- **Specifications & ABIs**: Architecture specification, register map, descriptor ABI, and micro-specs (`docs/`).
-- **Package & Bus Bundles**: Synthesizable packed-struct bus bundles in `rtl/dma_pkg.sv`.
-- **Register Block**: BAR0 APB slave register file in `rtl/blocks/csr_block.sv`, verified with self-checking APB testbench (`sim/tb_csr.sv`).
-- **Interface Definitions**: Verified SystemVerilog interfaces in `rtl/if/` elaborated via `sim/lint_top.sv`.
-
----
-
-## Verification Evidence
-
-All testbenches and lint checks pass with **0 errors and 0 warnings**:
-
-### 1. Milestone M4 ATS, PASID & ATC Simulation (`make sim-m4`)
+## Build and Run
 
 ```bash
-$ make sim-m4
-verilator --binary -sv --timing -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM \
-  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
-  rtl/dma_pkg.sv rtl/blocks/dma_channel.sv rtl/blocks/chan_arbiter.sv rtl/blocks/ats_pri_subsys.sv rtl/blocks/csr_block.sv rtl/dma_top.sv sim/axi_ram.sv sim/tb_m4.sv --top-module tb_m4 -o tb_m4
-=======================================================
- [tb_m4] Starting Milestone M4 Verification Suite...
-=======================================================
-
---- Test 1: ATS Disabled Passthrough ---
-  [OK]   Ch0 Done IRQ = 00000001
-  [OK]   Byte 0 in AXI RAM = 000000a0
-  [OK]   Byte 63 in AXI RAM = 000000df
-  [OK]   PCIe AT Field (Untranslated) = 00000000
-
---- Test 2: ATC Miss & Translation Fill ---
-  [OK]   Ch0 Done IRQ = 00000001
-  [OK]   Translated Data Byte 0 = 00000050
-  [OK]   Translated Data Byte 63 = 0000008f
-  [OK]   PCIe AT Field (Translated) = 00000002
-  [OK]   PCIe Translated Address = 00030000
-  [OK]   ATC Miss Count = 00000001
-
---- Test 3: ATC Hit Steady-State Streaming ---
-  [OK]   Ch0 Done IRQ (Hit) = 00000001
-  [OK]   Hit Data Byte 0 = 00000070
-  [OK]   PCIe AT Field (Hit) = 00000002
-  [OK]   ATC Hit Count Incremented = 00000001
-  [OK]   ATC Miss Count Unchanged = 00000001
-
---- Test 4: Translated Write (MWr) with PASID ---
-  [OK]   Ch4 C2H Done IRQ = 00000001
-  [OK]   Host Mem at Translated PA Byte 0 = 000000c0
-  [OK]   Host Mem at Translated PA Byte 63 = 000000ff
-  [OK]   PCIe AT Field (MWr Translated) = 00000002
-  [OK]   PCIe PASID Carried = 00000007
-  [OK]   PCIe PASID Enabled = 00000001
-
---- Test 5: Multi-Channel PASID Isolation ---
-  [OK]   Ch0 (PASID 1) Byte 0 = 00000011
-  [OK]   Ch1 (PASID 2) Byte 0 = 00000022
-
---- Test 6: ATC Invalidation ---
-  [OK]   CSR Inval: Miss Count Incremented = 00000005
-  [OK]   Host Inval: Miss Count Incremented = 00000006
-
---- Test 7: Permission Violation & Fault Abortion ---
-  [OK]   Channel Error Code (ERR_ATS_FAIL) = 00000008
-  [OK]   Per-Channel Abort IRQ = 00000001
-  [OK]   Done IRQ Not Asserted = 00000000
-  [OK]   WR Group Abort IRQ = 00000001
-
-=======================================================
- [tb_m4] ALL TESTS PASSED (0 errors)
-=======================================================
-- sim/tb_m4.sv:673: Verilog $finish
-```
-
-### 2. Milestone M3 Linked-List & Multi-Channel Simulation (`make sim-m3`)
-
-```bash
-$ make sim-m3
-verilator --binary -sv --timing -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM \
-  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
-  rtl/dma_pkg.sv rtl/blocks/dma_channel.sv rtl/blocks/chan_arbiter.sv rtl/blocks/ats_pri_subsys.sv rtl/blocks/csr_block.sv rtl/dma_top.sv sim/axi_ram.sv sim/tb_m3.sv --top-module tb_m3 -o tb_m3
-=======================================================
- [tb_m3] Starting Milestone M3 Verification Suite...
-=======================================================
-
---- Test 1: Multi-Element Contiguous H2C Linked-List Transfer ---
-  [OK]   Ch0 LL Done IRQ = 00000001
-  [OK]   Ch0 Byte 0 in AXI RAM = 000000a5
-  [OK]   Ch0 Byte 512 in AXI RAM = 000000a5
-  [OK]   Ch0 Byte 2047 in AXI RAM = 0000005a
-
---- Test 2: Non-Contiguous List with Link Element (LLP=1) ---
-  [OK]   Ch0 Jump Link Done = 00000001
-  [OK]   Ch0 Chunk 1 Byte 0 = 00000033
-  [OK]   Ch0 Chunk 2 Byte 0 = 00000033
-  [OK]   Ch0 Chunk 2 Byte 1023 = 00000032
-
---- Test 3: Cyclic Ring Mode with Cycle-Bit Toggling (TCB=1) ---
-  [OK]   Cyclic Ring Pass 1 Done = 00000001
-  [OK]   Cyclic Pass 1 Byte 0 = 00000077
-  [OK]   Cyclic Ring Pass 2 Done = 00000001
-  [OK]   Cyclic Pass 2 Byte 0 = 00000088
-
---- Test 4: Out-of-Order & RCB-Split Completion Reassembly ---
-  [OK]   Ch1 OOO Reassembly Done = 00000001
-  [OK]   Ch1 OOO Byte 0 = 0000005a
-  [OK]   Ch1 OOO Byte 511 = 000000a5
-  [OK]   Ch1 OOO Byte 1023 = 000000a5
-
---- Test 5: Multi-Element Linked-List C2H Transfer ---
-  [OK]   Ch4 C2H LL Done = 00000001
-  [OK]   C2H Host Mem Byte 0 = 000000c3
-  [OK]   C2H Host Mem Byte 512 = 000000c3
-  [OK]   C2H Host Mem Byte 1023 = 0000003c
-
---- Test 6: Concurrent 8-Channel Multi-Channel Execution ---
-  [OK]   Ch0 Concurrent H2C Match = 00000000
-  [OK]   Ch1 Concurrent H2C Match = 00000001
-  [OK]   Ch2 Concurrent H2C Match = 00000002
-  [OK]   Ch3 Concurrent H2C Match = 00000003
-  [OK]   Ch4 Concurrent C2H Match = 00000004
-  [OK]   Ch5 Concurrent C2H Match = 00000005
-  [OK]   Ch6 Concurrent C2H Match = 00000006
-  [OK]   Ch7 Concurrent C2H Match = 00000007
-
---- Test 7: Weighted Round-Robin (WRR) QoS Verification ---
-  [OK]   Ch0 QoS Weight = 8 = 00000008
-  [OK]   Ch1 QoS Weight = 1 = 00000001
-
-=======================================================
- [tb_m3] ALL TESTS PASSED (0 errors)
-=======================================================
-- sim/tb_m3.sv:560: Verilog $finish
-```
-
-### 3. Milestone M2 Directed Simulation (`make sim-m2`)
-
-```bash
-$ make sim-m2
-=======================================================
- [tb_m2] Starting Milestone M2 Verification Suite...
-=======================================================
---- Test 1: CSR Sanity ---                 [OK]
---- Test 2: Single-Beat H2C (64 Bytes) --- [OK]
---- Test 3: Multi-Beat H2C (512 Bytes) --- [OK]
---- Test 4: Single-Beat C2H (64 Bytes) --- [OK]
---- Test 5: Multi-Beat C2H (512 Bytes) --- [OK]
---- Test 6: 4KB Page Boundary Split ---    [OK]
---- Test 7: Full-Duplex Concurrent ---     [OK]
-=======================================================
- [tb_m2] ALL TESTS PASSED (0 errors)
-=======================================================
-```
-
-### 4. CSR Block Self-Checking Verification (`make sim-csr`)
-
-```bash
-$ make sim-csr
-[tb_csr] start
-  ok   ID_VERSION             = 444d0100        
-  ok   CAPABILITIES           = 200223f         
-  ok   CONTROL1 rb            = 14              
-  ok   ch0.enable             = 1               
-  ok   ch0.lle                = 1               
-  ok   ch0.lie                = 1               
-  ok   ch0.llp                = 12345678deadbeef
-  ok   ch0.dir(RD)            = 0               
-  ok   size be-write          = ffff00ff        
-  ok   ch0.doorbell pulse     = 1               
-  ok   ch0.mode(ST)           = 1               
-  ok   ch0.stream_user        = beef            
-  ok   ch0.pasid              = 5               
-  ok   ch0.pasid_en           = 1               
-  ok   ch0.pasid_prv          = 1               
-  ok   ch2.enable             = 1               
-  ok   ch2.dir(WR)            = 1               
-  ok   RD_INT_STATUS bit0     = 1               
-  ok   ch0 INT_STATUS done    = 1               
-  ok   ch0.ch_irq             = 1               
-  ok   RD_INT_STATUS cleared  = 0               
-  ok   RD_INT_STATUS bit1     = 1               
-  ok   global clear ch1       = 0               
-  ok   ATC_STATUS             = 56781234        
-  ok   ATS_CTRL rb            = 1               
-  ok   ats_ctrl_o             = 1               
-  ok   atc_inval_o            = 12300007        
-  ok   atc_inval_pulse_o      = 1               
-  ok   pslverr undecoded      = 1               
-[tb_csr] ALL PASS
-- sim/tb_csr.sv:169: Verilog $finish
-```
-
-### 5. Milestone M5 PRI Suspend/Resume & Isolation (`make sim-m5`)
-
-```bash
-$ make sim-m5
-verilator --binary -sv --timing -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM \
-  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
-  rtl/dma_pkg.sv rtl/blocks/dma_channel.sv rtl/blocks/chan_arbiter.sv rtl/blocks/ats_pri_subsys.sv rtl/blocks/csr_block.sv rtl/dma_top.sv sim/axi_ram.sv sim/tb_m5.sv --top-module tb_m5 -o tb_m5
-=======================================================
- [tb_m5] Starting Milestone M5 Verification Suite...
-=======================================================
-
---- Test 1: PRI Disabled Fallback ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   Fallback error is ERR_ATS_FAIL = 00000008
-  [OK]   No page request issued = 00000000
-
---- Test 2: PRI Fault & Resume ---
-  [OK]   ch0 CH_STATUS.state = 00000003
-  [OK]   One active fault context = 00000001
-  [OK]   ch0 IRQ = 00000001
-  [OK]   Resumed data byte 0 = 00000050
-  [OK]   Resumed data byte 63 = 0000008f
-  [OK]   Context freed after resume = 00000000
-
---- Test 3: Channel Isolation ---
-  [OK]   ch1 IRQ = 00000001
-  [OK]   ch0 still suspended while ch1 completes = 00000003
-  [OK]   One active context = 00000001
-  [OK]   ch0 IRQ = 00000001
-  [OK]   ch0 resumed data byte 0 = 00000090
-  [OK]   ch1 data byte 0 = 000000e0
-  [OK]   ch1 data byte 63 = 0000001f
-
---- Test 4: Concurrent Faults ---
-  [OK]   PRI_STATUS active contexts == 2 = 00000002
-  [OK]   ch0 IRQ = 00000001
-  [OK]   ch1 IRQ = 00000001
-  [OK]   ch0 concurrent-fault data byte 0 = 00000030
-  [OK]   ch1 concurrent-fault data byte 0 = 00000070
-  [OK]   All contexts freed = 00000000
-
---- Test 5: PRG Failure ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   PRG failure error is ERR_PRI_FAIL = 00000009
-  [OK]   Abort IRQ asserted = 00000001
-  [OK]   Done IRQ not asserted = 00000000
-
---- Test 6: PRG Timeout ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   PRG timeout error is ERR_PRI_TIMEOUT = 0000000a
-  [OK]   Timed-out context freed = 00000000
-
---- Test 7: Status Counters ---
-  [OK]   PRI_STATUS total page requests = 00000006
-  [OK]   PRI_STATUS last PRG code = 00000001
-  [OK]   PRI_STATUS no active contexts = 00000000
-
-=======================================================
- [tb_m5] ALL TESTS PASSED (0 errors)
-=======================================================
-- sim/tb_m5.sv:693: Verilog $finish
-```
-
-### 6. Milestone M6 Stream, P2P & ECC Simulation (`make sim-m6`)
-
-```bash
-$ make sim-m6
-verilator --binary -sv --timing -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM \
-  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
-  rtl/dma_pkg.sv rtl/blocks/ecc_secded_pkg.sv rtl/blocks/dma_channel.sv rtl/blocks/chan_arbiter.sv rtl/blocks/ats_pri_subsys.sv rtl/blocks/csr_block.sv rtl/dma_top.sv sim/axi_ram.sv sim/tb_m6.sv --top-module tb_m6 -o tb_m6
-make[1]: Entering directory '/home/user/repo/dma_cl/obj_dir'
-make[1]: Nothing to be done for 'default'.
-make[1]: Leaving directory '/home/user/repo/dma_cl/obj_dir'
-- V e r i l a t i o n   R e p o r t: Verilator 5.054 2026-11-01 rev conda-forge build 
-- Verilator: Built from 0.000 MB sources in 0 modules, into 0.000 MB in 0 C++ files needing 0.000 MB
-- Verilator: Walltime 0.019 s (elab=0.000, cvt=0.000, bld=0.018); cpu 0.001 s on 1 threads; allocated 11.148 MB
-=======================================================
- [tb_m6] Starting Milestone M6 Verification Suite...
-=======================================================
-
---- Test 1: C2H Parked Mid-Burst Isolation ---
-  [OK]   ch5 IRQ = 00000001
-  [OK]   ch4 CH_STATUS.state = 00000003
-  [OK]   ch4 still suspended = 00000001
-  [OK]   ch4 IRQ = 00000001
-  [OK]   ch4 512B in order after resume = 00000000
-  [OK]   ch5 512B while ch4 parked = 00000000
-
---- Test 2: Stream Out Framing ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   one stream beat = 00000001
-  [OK]   stream data byte 0 = 00000050
-  [OK]   stream data byte 63 = 0000008f
-  [OK]   stream TKEEP full = ffffffff
-  [OK]   stream TLAST = 00000001
-  [OK]   stream TUSER seed = 0000beef
-  [OK]   AXI-MM idle in stream mode = 00000000
-
---- Test 3: Stream Out Backpressure ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   beat delivered once = 00000001
-  [OK]   beat data intact after stall = 00000090
-  [OK]   single TLAST after stall = 00000001
-
---- Test 4: Stream In ---
-  [OK]   ch4 IRQ = 00000001
-  [OK]   streamed byte 0 into host = 00000010
-  [OK]   streamed byte 63 into host = 0000004f
-
---- Test 5: Stream In Framing Violation ---
-  [OK]   ch4 IRQ = 00000001
-  [OK]   stream frame error = 0000000c
-  [OK]   frame abort IRQ = 00000001
-  [OK]   frame no done IRQ = 00000000
-
---- Test 6: P2P Window Bypass ---
-  [OK]   ch5 IRQ = 00000001
-  [OK]   P2P byte 0 in host = 000000e0
-  [OK]   P2P byte 63 in host = 0000001f
-  [OK]   P2P request untranslated = 00000000
-  [OK]   P2P request no-snoop = 00000001
-  [OK]   no ATS request for P2P = 00000000
-  [OK]   P2P hit count = 00000001
-  [OK]   P2P status enable = 00000001
-
---- Test 7: ECC Single-Bit ATC ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   ch0 IRQ = 00000001
-  [OK]   ATC single corrected count = 00000001
-  [OK]   ECC corr sticky = 00000001
-  [OK]   ECC no uncorrectable = 00000000
-  [OK]   no channel error on corrected ECC = 00000000
-
---- Test 8: ECC Double-Bit PRI Context ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   PRI ctx ECC abort code = 00000007
-  [OK]   ECC uncorrectable sticky = 00000001
-  [OK]   PRI ctx freed after ECC abort = 00000000
-
---- Test 9: ECC Double-Bit Reorder RAM ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   reorder ECC abort code = 00000007
-  [OK]   reorder uncorrectable sticky = 00000001
-
-=======================================================
- [tb_m6] ALL TESTS PASSED (0 errors)
-=======================================================
-
-- sim/tb_m6.sv:803: Verilog $finish
-- S i m u l a t i o n   R e p o r t: Verilator 5.054 2026-11-01
-- Verilator: $finish at 4ns; walltime 0.407 s; speed 10.944 ns/s
-- Verilator: cpu 0.407 s on 1 threads; allocated 14 MB
-```
-
-### 7. Milestone M7 Wide Straddle, BDP & SVM Simulation (`make sim-m7`)
-
-```bash
-$ make lint-1024        # 1024-bit wide-build elaboration, 0 warnings
-$ make sim-m7
-verilator --binary -sv --timing -DDMA_DATA_WIDTH=1024 -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM \
-  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
-  rtl/dma_pkg.sv rtl/blocks/ecc_secded_pkg.sv rtl/blocks/dma_channel.sv rtl/blocks/chan_arbiter.sv rtl/blocks/ats_pri_subsys.sv rtl/blocks/csr_block.sv rtl/dma_top.sv sim/axi_ram.sv sim/tb_m7.sv --top-module tb_m7 -o tb_m7
-=======================================================
- [tb_m7] Starting Milestone M7 Verification Suite (DATA_WIDTH=1024)...
-=======================================================
-
---- Test 1: Wide RX Straddle Integrity ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   request beats (512B) = 00000004
-  [OK]   straddled TLP slots = 00000008
-  [OK]   wide RX 512B byte-exact = 00000000
-  [OK]   slot1 carried data = 00000001
-
---- Test 2: Wide TX Write Beats ---
-  [OK]   ch4 IRQ = 00000001
-  [OK]   TX beats (512B / TLP) = 00000008
-  [OK]   TX host bytes = 00000000
-
---- Test 3: BDP Sizing ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   BDP stall with depth=4 = 00000001
-  [OK]   BDP peak clamped at depth = 00000004
-  [OK]   BDP depth=4 data = 00000000
-  [OK]   ch0 IRQ = 00000001
-  [OK]   BDP no stall at depth=256 = 00000000
-  [OK]   BDP depth=256 data = 00000000
-
---- Test 4: SVM Hit-Under-Miss ---
-  [OK]   ch1 IRQ = 00000001
-  [OK]   ch1 IRQ = 00000001
-  [INFO] HUM-on sibling completed in 138 core cycles
-  [OK]   HUM sibling beat ATS hold = 00000001
-  [OK]   miss channel not done = 00000000
-  [OK]   HUM served count > 0 = 00000001
-  [OK]   ch0 IRQ = 00000001
-  [OK]   HUM miss resumed data = 00000000
-  [OK]   ch1 IRQ = 00000001
-  [INFO] no-HUM sibling completed in 208 core cycles
-  [OK]   no-HUM sibling waits for miss = 00000001
-  [OK]   SVM stall counted = 00000001
-  [OK]   ch0 IRQ = 00000001
-  [OK]   no-HUM miss resumed data = 00000000
-
---- Test 5: Sustained ATC-Hit Throughput ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   ch0 IRQ = 00000001
-  [OK]   throughput data = 00000000
-  [INFO] end-to-end: 8192 bytes in 245 cycles = 16 GB/s (slots=128)
-  [INFO] link window: 8192 bytes in 64 cycles = 64 GB/s
-  [OK]   link sustained >= 90% x16 = 00000001
-
-=======================================================
- [tb_m7] ALL TESTS PASSED (0 errors)
-=======================================================
-```
-
-### 8. Milestone M8 Wide Device-Side Datapath (`make sim-m8`)
-
-1024-bit build; the device-side AXI-MM / stream datapath moves 128 B per beat while the
-PCIe link keeps 64 B TLP slots.
-
-```
- [tb_m8] Starting Milestone M8 Verification Suite (DATA_WIDTH=1024)...
-
---- Test 1: Wide RX Straddle Integrity ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   request beats (512B) = 00000004
-  [OK]   straddled TLP slots = 00000008
-  [OK]   wide RX 512B byte-exact = 00000000
-  [OK]   slot1 carried data = 00000001
-
---- Test 2: Wide TX Write Beats ---
-  [OK]   ch4 IRQ = 00000001
-  [OK]   TX beats (512B / BEAT) = 00000004
-  [OK]   TX host bytes = 00000000
-
---- Test 3: BDP Sizing ---
-  [OK]   BDP stall with depth=4 = 00000001
-  [OK]   BDP peak clamped at depth = 00000004
-  [OK]   BDP depth=4 data = 00000000
-  [OK]   BDP no stall at depth=256 = 00000000
-  [OK]   BDP depth=256 data = 00000000
-
---- Test 4: SVM Hit-Under-Miss ---
-  [INFO] HUM-on sibling completed in 138 core cycles
-  [OK]   HUM sibling beat ATS hold = 00000001
-  [OK]   miss channel not done = 00000000
-  [OK]   HUM served count > 0 = 00000001
-  [OK]   HUM miss resumed data = 00000000
-  [INFO] no-HUM sibling completed in 208 core cycles
-  [OK]   no-HUM sibling waits for miss = 00000001
-  [OK]   SVM stall counted = 00000001
-  [OK]   no-HUM miss resumed data = 00000000
-
---- Test 5: Sustained ATC-Hit Throughput ---
-  [OK]   throughput data = 00000000
-  [INFO] end-to-end: 8192 bytes in 142 cycles = 28 GB/s (slots=128)
-  [INFO] link window: 8192 bytes in 64 cycles = 64 GB/s
-  [OK]   link sustained >= 90% x16 = 00000001
-
---- Test 6: Wide Stream-Out Beats ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   stream beats (512B / BEAT) = 00000004
-  [OK]   stream beat0 byte 0 = 000000a0
-  [OK]   stream beat0 byte 127 = 0000001f
-  [OK]   stream TLAST on last beat = 00000001
-  [OK]   stream full TKEEP = 00000001
-  [OK]   stream TUSER seed = 0000beef
-  [OK]   stream AXI-MM idle = 00000000
-
---- Test 7: End-to-End Line Rate ---
-  [OK]   ch0 IRQ = 00000001
-  [OK]   end-to-end data = 00000000
-  [INFO] end-to-end: 8192 bytes in 142 cycles = 28 GB/s
-  [OK]   end-to-end >= 90% x16 = 00000001
-
-=======================================================
- [tb_m8] ALL TESTS PASSED (0 errors)
-=======================================================
-```
-
-Doorbell → done IRQ is 142 core cycles for 8 KB = **28.8 GB/s** (91.6% of the 31.5 GB/s
-x16 Gen4 line rate); the link window remains 64 GB/s.
-
----
-
-## Quickstart & Commands
-
-### Prerequisites
-- **Verilator** (>= 5.020)
-- **GCC / Clang** (C++14 or newer)
-- **GNU Make**
-
-### Running Targets
-```bash
-# Full RTL hierarchy lint
+# Lint the full RTL hierarchy (512-bit default)
 make lint
 
-# Interface contract lint
+# Lint the interface contracts
 make lint-if
-
-# Run behavioral self-checking APB CSR testbench
-make sim-csr
-
-# Run Milestone M2 end-to-end directed simulation (7 tests)
-make sim-m2
-
-# Run Milestone M3 linked-list & multi-channel simulation (7 tests)
-make sim-m3
-
-# Run Milestone M4 ATS, PASID datapath & ATC simulation (7 tests)
-make sim-m4
-
-# Run Milestone M5 PRI suspend/resume & channel isolation simulation (7 tests)
-make sim-m5
-
-# Run Milestone M6 stream, P2P & ECC simulation (9 tests)
-make sim-m6
 
 # Lint the 1024-bit wide build
 make lint-1024
 
-# Run Milestone M7 wide straddle, BDP & SVM simulation (5 tests, 1024-bit build)
-make sim-m7
-
-# Run Milestone M8 wide device-side datapath simulation (7 tests, 1024-bit build)
-make sim-m8
-
-# Run full regression suite (all lint + all simulations)
-make clean && make lint && make lint-if && make lint-1024 && make sim-csr && make sim-m2 && make sim-m3 && make sim-m4 && make sim-m5 && make sim-m6 && make sim-m7 && make sim-m8
-
-# Clean generated build and simulation directories
-make clean
+# Behavioral APB register-file checks
+make sim-csr
 ```
 
----
+The directed simulation targets build a Verilator model and run it:
 
-## Development Milestones
+```bash
+make sim-m2     # register-mode H2C/C2H, 4 KB segmentation, full duplex
+make sim-m3     # linked-list, link elements, cyclic rings, reorder, 8-channel QoS
+make sim-m4     # ATS translation, ATC, PASID, invalidation, permissions
+make sim-m5     # PRI page-fault suspend/resume, isolation, PRG failure/timeout
+make sim-m6     # AXI4-Stream, P2P window, ECC single/double-bit handling
+make sim-m7     # 1024-bit build: straddle, BDP credits, hit-under-miss
+make sim-m8     # 1024-bit build: 128 B device beats, AXI/stream packing, line rate
+```
 
-- [x] **M0**: Architecture specification & interview synthesis sign-off
-- [x] **M1**: Register map, descriptor ABI, DWC-PAA signal contract, ATS/PRI micro-spec, SV interface contracts, APB CSR block implementation & testbench
-- [x] **M2**: RTL: IP-Agnostic DMA Core (native PCIe transaction bus) + 1 Read (H2C) + 1 Write (C2H) channel register mode (DATA_WIDTH=512) with 4KB segmentation & full-duplex verification
-- [x] **M3**: RTL: Linked-list descriptor engine + tag manager + reorder buffer + multi-channel arbiter (8 channels, WRR QoS, out-of-order completion reassembly)
-- [x] **M4**: RTL: ATS + PASID datapath + 64-entry ATC (device TLB) + invalidation engine + permission check fault isolation
-- [x] **M5**: RTL: PRI page-fault suspend/resume FSM + per-channel fault isolation
-- [x] **M6**: RTL: AXI4-Stream extension + P2P + ECC/error handling
-- [x] **M7**: RTL: 1024-bit straddle datapath & BDP/SVM latency tuning
-- [x] **M8**: RTL: 1024-bit device-side datapath (128 B AXI-MM/stream beats, dual-slot commits) & end-to-end line-rate closure
+Each target recompiles into the shared `obj_dir/`, so run them sequentially. A single
+compilation without Make looks like this:
 
----
+```bash
+verilator --binary -sv --timing -DDMA_DATA_WIDTH=1024 \
+  -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM \
+  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
+  rtl/dma_pkg.sv rtl/blocks/ecc_secded_pkg.sv rtl/blocks/dma_channel.sv \
+  rtl/blocks/chan_arbiter.sv rtl/blocks/ats_pri_subsys.sv rtl/blocks/csr_block.sv \
+  rtl/dma_top.sv sim/axi_ram.sv sim/tb_m8.sv \
+  --top-module tb_m8 -o tb_m8
+./obj_dir/tb_m8
+```
 
-## Milestone Specifications, Plans & Architectural Decisions
+Omit `-DDMA_DATA_WIDTH=1024` for the 512-bit build. `make clean` removes `obj_dir/`,
+`build/` and `*.vvp`.
 
-| Milestone | Status | Design Specification | Implementation Plan | Key Architectural Decisions |
-|:---:|:---:|---|---|---|
-| **M0** | Done | [`docs/dma_architecture_spec.md`](docs/dma_architecture_spec.md) | — | Vendor-neutral native PCIe transaction bus (`pcie_req_bus_t` / `pcie_cpl_bus_t`), 512-bit datapath @ 500 MHz, dual-mode AXI4-MM & AXI4-Stream, modular DWC-PAA controller adapter decoupling. |
-| **M1** | Done | [`docs/m1_register_map.md`](docs/m1_register_map.md)<br>[`docs/m1_descriptor_abi.md`](docs/m1_descriptor_abi.md)<br>[`docs/m1_paa_contract.md`](docs/m1_paa_contract.md)<br>[`docs/m1_ats_pri_microspec.md`](docs/m1_ats_pri_microspec.md) | — | Zero-wait BAR0 APB slave register file with W1C interrupt handling, packed-struct bus bundles across module boundaries, 24-byte HDMA descriptor memory ABI, and interface lint elaboration. |
-| **M2** | Done | [`docs/superpowers/specs/2026-10-22-milestone-m2-ip-agnostic-dma-design.md`](docs/superpowers/specs/2026-10-22-milestone-m2-ip-agnostic-dma-design.md) | [`docs/superpowers/plans/2026-10-22-milestone-m2-ip-agnostic-dma.md`](docs/superpowers/plans/2026-10-22-milestone-m2-ip-agnostic-dma.md) | Register-mode H2C/C2H data movers, dynamic hardware 4KB page segmentation splits, round-robin request arbiter with multi-beat burst locking, behavioral 512-bit AXI-RAM slave model (`sim/axi_ram.sv`), and 7-test directed suite. |
-| **M3** | Done | [`docs/superpowers/specs/2026-10-23-milestone-m3-linked-list-reorder-design.md`](docs/superpowers/specs/2026-10-23-milestone-m3-linked-list-reorder-design.md) | [`docs/superpowers/plans/2026-10-23-milestone-m3-linked-list-reorder.md`](docs/superpowers/plans/2026-10-23-milestone-m3-linked-list-reorder.md) | Autonomous hardware descriptor fetch FSM, chained lists (`LLP=1`), cyclic ring buffers (`TCB=1`), tag-managed Reorder Buffer (ROB) supporting RCB-split and out-of-order completions, scaling to 8 channels, Deficit-WRR request arbiter with QoS weights, tag slicing (`tag[9:7]`). |
-| **M4** | Done | [`docs/superpowers/specs/2026-10-23-milestone-m4-ats-pasid-atc-design.md`](docs/superpowers/specs/2026-10-23-milestone-m4-ats-pasid-atc-design.md) | [`docs/superpowers/plans/2026-10-23-milestone-m4-ats-pasid-atc.md`](docs/superpowers/plans/2026-10-23-milestone-m4-ats-pasid-atc.md) | Centralized 64-entry fully-associative ATC device TLB (1-cycle hit path), tag lookup on `{pasid_en, pasid, vpn}`, Translation Agent FSM with request skid buffer issuing ATS requests on miss, physical address replacement (`AT=10b`), single-cycle invalidation engine (CSR + Host IOMMU), permission check and fault abortion with `ERR_ATS_FAIL` (`4'h8`), CDC abort pulse stretcher. |
-| **M5** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md`](docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m5-pri-fault-isolation.md`](docs/superpowers/plans/2026-12-02-milestone-m5-pri-fault-isolation.md) | Fault-context table (64) with whole-channel suspend gating, PRG-index matching, PRI_CTRL timeout, ERR_PRI_FAIL/ERR_PRI_TIMEOUT, ST_SUSPEND reporting |
-| **M6** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m6-stream-p2p-ecc-design.md`](docs/superpowers/specs/2026-12-02-milestone-m6-stream-p2p-ecc-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m6-stream-p2p-ecc.md`](docs/superpowers/plans/2026-12-02-milestone-m6-stream-p2p-ecc.md) | Dual-mode AXI4-Stream device port per channel (`STREAM_CTRL`: TDATA/TKEEP/TLAST/TUSER, AXI-MM idle), P2P BAR window bypass with `no_snoop` and no ATS lookup, per-channel arbiter `ch_block` (releasing a parked burst lock via the `*_d` fallback), SECDED codec package over ATC/PRI-context/reorder SRAMs with one-shot injection, live scrub, `ERR_ECC_UNCORR` abort, `ERR_ST_FRAME` (`4'hC`), CSR P2P/ECC block and CDC event stretchers. |
-| **M7** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m7-wide-straddle-bdp-svm-design.md`](docs/superpowers/specs/2026-12-02-milestone-m7-wide-straddle-bdp-svm-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m7-wide-straddle-bdp-svm.md`](docs/superpowers/plans/2026-12-02-milestone-m7-wide-straddle-bdp-svm.md) | Build-switchable 1024-bit PCIe app interface (`+define+DMA_DATA_WIDTH=1024`) with two TLP payload slots per RX beat and per-slot completion metadata, 64 tags/channel, `SLOT_AW` reorder addressing and 64 B commit strobes; `BDP_CTRL/BDP_STATUS` read-credit pipeline (outstanding MRds, stall/peak counters) gating the arbiter; ATC hit-under-miss behind `SVM_CTRL` with `SVM_STATUS` head-of-line stall/served counters. Measured link window 64 GB/s (8192 B in 64 beats) at 500 MHz. |
-| **M8** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m8-wide-device-datapath-design.md`](docs/superpowers/specs/2026-12-02-milestone-m8-wide-device-datapath-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m8-wide-device-datapath.md`](docs/superpowers/plans/2026-12-02-milestone-m8-wide-device-datapath.md) | 1024-bit device-side packing: AXI-MM `awsize/arsize` = 128 B and `BEAT_BYTES=128` (4 beats per 512 B segment), H2C reorder commits stride 2 x 64 B slots with paired SECDED and one completion `bytes_received` update per wide beat, C2H 128 B AXI fetch + 128 B MWr beats, 128 B AXI4-Stream in/out beats; 7-test wide suite; measured 28.8 GB/s doorbell→IRQ (91.6% of x16 Gen4) with the 64 GB/s link window unchanged. |
+`make synth-csr` converts `csr_block.sv` with sv2v and runs a Yosys generic synthesis to
+prove the register block is synthesizable. Full-top synthesis is not part of the Makefile;
+`make lint` runs Verilator in synthesis-oriented `-Wall` mode.
 
+## Verification
+
+Every directed testbench is self-checking and prints a final `ALL TESTS PASSED` or
+`FAILED: N error(s)` summary (`[FAIL]` lines name the checks). The Make targets do not gate on
+the process exit status, so read the summary. Coverage by suite:
+
+| Target | Build | Tests | Focus |
+|---|---|---|---|
+| `sim-csr` | 512 | directed | Register reset values, read/write, W1C, channel decode |
+| `sim-m2` | 512 | 7 | CSR sanity, single/multi-beat H2C and C2H, 4 KB split, full duplex |
+| `sim-m3` | 512 | 7 | Contiguous and linked lists, cyclic ring, RCB-split out-of-order reassembly, 8 channels, WRR weights |
+| `sim-m4` | 512 | 7 | ATS disabled passthrough, miss/fill, hit streaming, translated writes with PASID, PASID isolation, invalidation, permission abort |
+| `sim-m5` | 512 | 7 | PRI fallback, suspend/resume, sibling isolation, concurrent contexts, PRG failure, timeout, status counters |
+| `sim-m6` | 512 | 9 | C2H parked mid-burst, stream out/in, backpressure, framing violation, P2P bypass, ECC correction/double-bit aborts |
+| `sim-m7` | 1024 | 5 | Wide RX straddle, wide TX beats, BDP credit stall, hit-under-miss, link-window throughput |
+| `sim-m8` | 1024 | 7 | Wide RX/TX packing, BDP, hit-under-miss, 128 B stream beats, end-to-end rate |
+
+Measured throughput in the 1024-bit build at the 500 MHz model (`tb_m8`):
+
+- Link window (completion beats accepted): 8 KB in 64 core cycles = **64 GB/s**.
+- Doorbell → done IRQ for an 8 KB ATC-hit H2C transfer: 142 core cycles =
+  **28.8 GB/s**, 91.6 % of the 31.5 GB/s Gen4 x16 payload rate.
+- Stream out: 4 beats of 128 B per 512 B segment with full `tkeep` and one `tlast`.
+
+## Known Limitations
+
+- **Device clock bridging**: `axi_clk`/`axi_rst_n` are top-level ports, but the device-side
+  AXI4-MM and stream logic currently runs in the `core_clk` domain; no asynchronous FIFO is
+  instantiated between the two. Treat the AXI ports as `core_clk`-synchronous until a bridge
+  is added.
+- **DWC adapter**: `rtl/blocks/dwc_paa.sv` is a structural stub and is not instantiated in
+  `dma_top`. Integration with a DWC PCIe controller happens through the
+  `pcie_req_bus_t`/`pcie_cpl_bus_t` contract; the TLP framing, credit and MSI-X logic in that
+  block are not implemented.
+- **Register reconciliation**: offsets and bit positions follow the HDMA model used by the
+  Linux driver, but several fields are still marked `⚑RECONCILE`. Lock them against the
+  target databook and driver headers before tape-out.
+- **Unconsumed registers**: `PREFETCH`, `HANDSHAKE`, `CYCLE_SYNC` and `INT_SETUP` are
+  read/write storage, and `SOFT_RESET` emits a one-cycle pulse; none is consumed by the
+  movers yet. IRQs are driven by the done/abort pending bits, and the watermark event source
+  is tied low (`stat.watermark_irq = 0`), so the watermark pending bit never sets.
+- **Synthesis**: only the register block has an automated synthesis check. The full core is
+  lint-clean in Verilator but has not been synthesized in this repository.
+- **Simulation model**: `sim/axi_ram.sv` is a behavioral AXI4-MM slave for testbenches, not
+  a synthesizable memory subsystem.
+
+## Documentation
+
+- `docs/dma_architecture_spec.md` — requirements, datapath sizing and design decisions.
+- `docs/m1_register_map.md` — full BAR0 map and reconciliation checklist.
+- `docs/m1_descriptor_abi.md` — descriptor format and driver mapping.
+- `docs/m1_paa_contract.md` — host PCIe application-adapter signal contract.
+- `docs/m1_ats_pri_microspec.md` — ATS, ATC and PRI state machines.
+- `docs/superpowers/specs/`, `docs/superpowers/plans/` — dated design specifications and
+  implementation plans for individual features.
+
+## License
+
+MIT License — see [`LICENSE`](LICENSE). Copyright (c) 2026 inexus.
