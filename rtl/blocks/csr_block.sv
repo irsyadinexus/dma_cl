@@ -321,6 +321,26 @@ module csr_block #(
   // ==========================================================================
   // Read mux (combinational)
   // ==========================================================================
+  // Aggregated status vectors. Computed with continuous assignments so the
+  // read mux contains no loops on conditional (case) paths, which would leave
+  // loop variables unassigned on other paths and infer latches.
+  logic [NUM_RD_CH-1:0] rd_int_status;
+  logic [NUM_WR_CH-1:0] wr_int_status;
+  logic [NUM_RD_CH-1:0] rd_err_status;
+  logic [NUM_WR_CH-1:0] wr_err_status;
+
+  generate
+    for (genvar g = 0; g < NUM_RD_CH; g++) begin : g_rd_status
+      assign rd_int_status[g] = done_pend[g] | abort_pend[g] | wmk_pend[g];
+      assign rd_err_status[g] = (ch_stat[g].err != ERR_NONE);
+    end
+    for (genvar g = 0; g < NUM_WR_CH; g++) begin : g_wr_status
+      assign wr_int_status[g] = done_pend[NUM_RD_CH+g] | abort_pend[NUM_RD_CH+g]
+                                | wmk_pend[NUM_RD_CH+g];
+      assign wr_err_status[g] = (ch_stat[NUM_RD_CH+g].err != ERR_NONE);
+    end
+  endgenerate
+
   logic [31:0] rdata;
   always_comb begin
     rdata = 32'h0;
@@ -331,15 +351,10 @@ module csr_block #(
         O_RD_ENGINE_EN:  rdata = {31'b0, rd_engine_en_r};
         O_WR_ENGINE_EN:  rdata = {31'b0, wr_engine_en_r};
         O_SOFT_RESET:    rdata = {31'b0, soft_reset_r};
-        O_RD_INT_STATUS: for (int g = 0; g < NUM_RD_CH; g++)
-                           rdata[g] = done_pend[g] | abort_pend[g] | wmk_pend[g];
-        O_WR_INT_STATUS: for (int g = 0; g < NUM_WR_CH; g++)
-                           rdata[g] = done_pend[NUM_RD_CH+g] | abort_pend[NUM_RD_CH+g]
-                                      | wmk_pend[NUM_RD_CH+g];
-        O_RD_ERR_STATUS: for (int g = 0; g < NUM_RD_CH; g++)
-                           rdata[g] = (ch_stat[g].err != ERR_NONE);
-        O_WR_ERR_STATUS: for (int g = 0; g < NUM_WR_CH; g++)
-                           rdata[g] = (ch_stat[NUM_RD_CH+g].err != ERR_NONE);
+        O_RD_INT_STATUS: rdata[NUM_RD_CH-1:0] = rd_int_status;
+        O_WR_INT_STATUS: rdata[NUM_WR_CH-1:0] = wr_int_status;
+        O_RD_ERR_STATUS: rdata[NUM_RD_CH-1:0] = rd_err_status;
+        O_WR_ERR_STATUS: rdata[NUM_WR_CH-1:0] = wr_err_status;
         default: rdata = 32'h0;
       endcase
     end else if (ch_hit) begin

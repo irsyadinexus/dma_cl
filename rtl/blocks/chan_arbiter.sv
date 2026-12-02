@@ -35,7 +35,11 @@ module chan_arbiter #(
   logic [CH_WIDTH-1:0] rr_ptr;
   logic [7:0]          credit [NUM_CH];
 
-  // Helper function: select next requesting channel via WRR
+  // Helper function: select next requesting channel via WRR.
+  // Loop counters and index are declared at function scope and initialised
+  // unconditionally: sv2v lowers block-scoped loop temporaries into nested
+  // regs that Yosys reports as inferred latches when the loop sits on a
+  // conditional path.
   function automatic logic [CH_WIDTH-1:0] pick_wrr_grant(
     input logic [CH_WIDTH-1:0]    ptr,
     input dma_pkg::pcie_req_bus_t reqs [NUM_CH],
@@ -43,14 +47,18 @@ module chan_arbiter #(
     output logic                  valid,
     output logic                  refresh_req
   );
+    integer              i;
+    integer              idx;
     logic [CH_WIDTH-1:0] chosen;
-    valid = 1'b0;
+    valid       = 1'b0;
     refresh_req = 1'b0;
-    chosen = ptr;
+    chosen      = ptr;
+    i           = 0;
+    idx         = 0;
 
     // Pass 1: find channel with valid request and available credit
-    for (int i = 0; i < NUM_CH; i++) begin
-      int unsigned idx = (int'(ptr) + i) % NUM_CH;
+    for (i = 0; i < NUM_CH; i++) begin
+      idx = (int'(ptr) + i) % NUM_CH;
       if (reqs[idx].valid && cr[idx] > 0 && !valid) begin
         chosen = CH_WIDTH'(idx);
         valid = 1'b1;
@@ -59,8 +67,8 @@ module chan_arbiter #(
 
     // Pass 2: if all requesting channels exhausted credits, trigger refresh
     if (!valid) begin
-      for (int i = 0; i < NUM_CH; i++) begin
-        int unsigned idx = (int'(ptr) + i) % NUM_CH;
+      for (i = 0; i < NUM_CH; i++) begin
+        idx = (int'(ptr) + i) % NUM_CH;
         if (reqs[idx].valid && !valid) begin
           chosen = CH_WIDTH'(idx);
           valid = 1'b1;
@@ -71,14 +79,15 @@ module chan_arbiter #(
     return chosen;
   endfunction
 
-  // Request arbitration logic
+  // Request arbitration logic. The grant function is evaluated
+  // unconditionally so every internal temporary is assigned on all paths;
+  // the burst lock then overrides the result.
   always_comb begin
+    gnt = pick_wrr_grant(rr_ptr, ch_req, credit, gnt_valid, need_refresh);
     if (in_burst) begin
       gnt          = burst_ch;
       gnt_valid    = ch_req[burst_ch].valid;
       need_refresh = 1'b0;
-    end else begin
-      gnt = pick_wrr_grant(rr_ptr, ch_req, credit, gnt_valid, need_refresh);
     end
   end
 
@@ -89,7 +98,9 @@ module chan_arbiter #(
       in_burst <= 1'b0;
       burst_ch <= '0;
       for (int i = 0; i < NUM_CH; i++) begin
-        credit[i] <= (ch_qos[i] == 4'd0) ? 8'd1 : {4'b0, ch_qos[i]};
+        // Async reset must be a constant. Credits start empty and are loaded
+        // from ch_qos on the first grant / refresh (need_refresh path).
+        credit[i] <= 8'd0;
       end
     end else begin
       // Refresh credits when exhausted
