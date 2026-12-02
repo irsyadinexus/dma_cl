@@ -84,7 +84,8 @@ package dma_pkg;
                              ERR_ATS_FAIL       = 4'h8, // translation failed
                              ERR_PRI_FAIL       = 4'h9, // page-request denied
                              ERR_PRI_TIMEOUT    = 4'hA,
-                             ERR_4KB_VIOL       = 4'hB
+                             ERR_4KB_VIOL       = 4'hB,
+                             ERR_ST_FRAME       = 4'hC  // AXI4-Stream framing violation (M6)
                            } err_code_e;
 
   // ---------------------------------------------------------------------------

@@ -87,8 +87,8 @@ module dma_top (
           ch_err_sticky[i]   <= ERR_NONE;
           abort_pulse_cnt[i] <= '0;
         end else begin
-          if (fault_abort[i]) begin
-            ch_err_sticky[i]   <= fault_err[i];
+          if (fault_abort[i] || ch_fault_req[i]) begin
+            ch_err_sticky[i]   <= ch_fault_req[i] ? ch_fault_code[i] : fault_err[i];
             abort_pulse_cnt[i] <= 5'd16; // CDC pulse stretch across 100MHz csr_clk
           end else if (abort_pulse_cnt[i] != 0) begin
             abort_pulse_cnt[i] <= abort_pulse_cnt[i] - 1'b1;
@@ -134,7 +134,12 @@ module dma_top (
         .req        (ch_req[g]),
         .req_ready  (ch_req_ready[g]),
         .cpl        (ch_cpl[g]),
-        .cpl_ready  (ch_cpl_ready[g])
+        .cpl_ready  (ch_cpl_ready[g]),
+        .ecc_ctrl   (ecc_ctrl),
+        .fault_req_o     (ch_fault_req[g]),
+        .fault_code_o    (ch_fault_code[g]),
+        .ecc_corr_o      (ch_ecc_corr[g]),
+        .ecc_inj_fired_o (ch_ecc_inj[g])
       );
     end
   endgenerate
@@ -151,6 +156,7 @@ module dma_top (
     .core_clk     (core_clk),
     .core_rst_n   (core_rst_n),
     .ch_qos       (ch_qos),
+    .ch_block     (ch_suspend),
     .ch_req       (ch_req),
     .ch_req_ready (ch_req_ready),
     .ch_cpl       (ch_cpl),
@@ -172,6 +178,19 @@ module dma_top (
   logic [31:0]          pri_status;
   logic [NUM_CH-1:0]    ch_suspend;
 
+  // ---- M6: P2P window, ECC, per-channel fault side-band ----
+  logic ecc_corr_subsys, ecc_inj_subsys;
+  logic [31:0]          p2p_ctrl;
+  logic [63:0]          p2p_base, p2p_limit;
+  logic [31:0]          p2p_stat;
+  logic [31:0]          ecc_ctrl;
+  logic [15:0]          ecc_corr_cnt;
+  logic                 ecc_corr_evt, ecc_uncorr_evt, ecc_inj_done;
+  logic [NUM_CH-1:0]    ch_fault_req;
+  err_code_e            ch_fault_code [NUM_CH];
+  logic [NUM_CH-1:0]    ch_ecc_corr;
+  logic [NUM_CH-1:0]    ch_ecc_inj;
+
   // ---- ATS/PASID/PRI Subsystem (Milestone M4) ----
   ats_pri_subsys #(.NUM_CH(NUM_CH)) u_ats (
     .core_clk        (core_clk),
@@ -189,14 +208,59 @@ module dma_top (
     .ats_en          (ats_ctrl[0]),
     .pri_en          (pri_ctrl[0]),
     .pri_ctrl        (pri_ctrl),
+    .p2p_ctrl        (p2p_ctrl),
+    .p2p_base        (p2p_base),
+    .p2p_limit       (p2p_limit),
+    .ecc_ctrl        (ecc_ctrl),
     .atc_inval_reg   (atc_inval),
     .atc_inval_pulse (atc_inval_pulse),
     .atc_stat        (atc_stat),
     .fault_abort_o   (fault_abort),
     .fault_err_o     (fault_err),
     .ch_suspend_o    (ch_suspend),
-    .pri_status_o    (pri_status)
+    .pri_status_o    (pri_status),
+    .p2p_stat        (p2p_stat),
+    .ecc_corr_o      (ecc_corr_subsys),
+    .ecc_inj_fired_o (ecc_inj_subsys)
   );
+
+  // ---- ECC event aggregation (core domain pulses, stretched for csr_clk) ----
+  logic ecc_corr_pulse, ecc_uncorr_pulse, ecc_inj_pulse;
+  logic [4:0] ecc_corr_stretch, ecc_uncorr_stretch, ecc_inj_stretch;
+
+  always_comb begin
+    ecc_corr_pulse   = ecc_corr_subsys;
+    ecc_inj_pulse    = ecc_inj_subsys;
+    ecc_uncorr_pulse = 1'b0;
+    for (int i = 0; i < NUM_CH; i++) begin
+      ecc_corr_pulse   = ecc_corr_pulse   | ch_ecc_corr[i];
+      ecc_inj_pulse    = ecc_inj_pulse    | ch_ecc_inj[i];
+      ecc_uncorr_pulse = ecc_uncorr_pulse |
+                         (fault_abort[i] && (fault_err[i] == ERR_ECC_UNCORR)) |
+                         (ch_fault_req[i] && (ch_fault_code[i] == ERR_ECC_UNCORR));
+    end
+  end
+
+  assign ecc_corr_evt   = (ecc_corr_stretch   != 0);
+  assign ecc_uncorr_evt = (ecc_uncorr_stretch != 0);
+  assign ecc_inj_done   = (ecc_inj_stretch    != 0);
+
+  always_ff @(posedge core_clk or negedge core_rst_n) begin
+    if (!core_rst_n) begin
+      ecc_corr_cnt      <= '0;
+      ecc_corr_stretch  <= '0;
+      ecc_uncorr_stretch <= '0;
+      ecc_inj_stretch   <= '0;
+    end else begin
+      if (ecc_corr_pulse) ecc_corr_cnt <= ecc_corr_cnt + 16'd1;
+      ecc_corr_stretch   <= ecc_corr_pulse   ? 5'd16 :
+                            ((ecc_corr_stretch   != 0) ? ecc_corr_stretch   - 1'b1 : 5'd0);
+      ecc_uncorr_stretch <= ecc_uncorr_pulse ? 5'd16 :
+                            ((ecc_uncorr_stretch != 0) ? ecc_uncorr_stretch - 1'b1 : 5'd0);
+      ecc_inj_stretch    <= ecc_inj_pulse    ? 5'd16 :
+                            ((ecc_inj_stretch    != 0) ? ecc_inj_stretch    - 1'b1 : 5'd0);
+    end
+  end
 
   // ---- CSR Register Block (Connected Directly to Top APB) ----
   csr_block #(.NUM_RD_CH(NUM_RD_CH), .NUM_WR_CH(NUM_WR_CH), .APB_AW(APB_AW)) u_csr (
@@ -223,7 +287,16 @@ module dma_top (
     .atc_inval_pulse_o (atc_inval_pulse),
     .atc_stat_i        (atc_stat),
     .pri_ctrl_o        (pri_ctrl),
-    .pri_status_i      (pri_status)
+    .pri_status_i      (pri_status),
+    .p2p_ctrl_o        (p2p_ctrl),
+    .p2p_base_o        (p2p_base),
+    .p2p_limit_o       (p2p_limit),
+    .ecc_ctrl_o        (ecc_ctrl),
+    .p2p_stat_i        (p2p_stat),
+    .ecc_corr_cnt_i    (ecc_corr_cnt),
+    .ecc_corr_evt_i    (ecc_corr_evt),
+    .ecc_uncorr_evt_i  (ecc_uncorr_evt),
+    .ecc_inj_done_i    (ecc_inj_done)
   );
 
 endmodule

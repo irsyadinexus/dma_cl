@@ -10,6 +10,8 @@ module chan_arbiter #(
   input  logic                   core_rst_n,
   // Per-channel QoS weights (from ch_ctrl.qos)
   input  logic [3:0]             ch_qos       [NUM_CH],
+  // Per-channel block mask (PRI-suspended channels cannot be granted)
+  input  logic [NUM_CH-1:0]      ch_block,
   // Per-channel requester & completion side
   input  dma_pkg::pcie_req_bus_t ch_req       [NUM_CH],
   output logic                   ch_req_ready [NUM_CH],
@@ -44,6 +46,7 @@ module chan_arbiter #(
     input logic [CH_WIDTH-1:0]    ptr,
     input dma_pkg::pcie_req_bus_t reqs [NUM_CH],
     input logic [7:0]             cr   [NUM_CH],
+    input logic [NUM_CH-1:0]      blk,
     output logic                  valid,
     output logic                  refresh_req
   );
@@ -59,7 +62,7 @@ module chan_arbiter #(
     // Pass 1: find channel with valid request and available credit
     for (i = 0; i < NUM_CH; i++) begin
       idx = (int'(ptr) + i) % NUM_CH;
-      if (reqs[idx].valid && cr[idx] > 0 && !valid) begin
+      if (reqs[idx].valid && cr[idx] > 0 && !valid && !blk[idx]) begin
         chosen = CH_WIDTH'(idx);
         valid = 1'b1;
       end
@@ -69,7 +72,7 @@ module chan_arbiter #(
     if (!valid) begin
       for (i = 0; i < NUM_CH; i++) begin
         idx = (int'(ptr) + i) % NUM_CH;
-        if (reqs[idx].valid && !valid) begin
+        if (reqs[idx].valid && !valid && !blk[idx]) begin
           chosen = CH_WIDTH'(idx);
           valid = 1'b1;
           refresh_req = 1'b1;
@@ -83,8 +86,13 @@ module chan_arbiter #(
   // unconditionally so every internal temporary is assigned on all paths;
   // the burst lock then overrides the result.
   always_comb begin
-    gnt = pick_wrr_grant(rr_ptr, ch_req, credit, gnt_valid, need_refresh);
-    if (in_burst) begin
+    gnt = pick_wrr_grant(rr_ptr, ch_req, credit, ch_block, gnt_valid, need_refresh);
+    if (in_burst && ch_block[burst_ch]) begin
+      // The locked channel was suspended (PRI park): release the burst lock so
+      // sibling channels are not head-of-line blocked.
+      gnt_valid    = 1'b0;
+      need_refresh = 1'b0;
+    end else if (in_burst) begin
       gnt          = burst_ch;
       gnt_valid    = ch_req[burst_ch].valid;
       need_refresh = 1'b0;
@@ -103,6 +111,8 @@ module chan_arbiter #(
         credit[i] <= 8'd0;
       end
     end else begin
+      if (in_burst && ch_block[burst_ch]) in_burst <= 1'b0;
+
       // Refresh credits when exhausted
       if (need_refresh) begin
         for (int i = 0; i < NUM_CH; i++) begin

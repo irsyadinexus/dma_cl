@@ -29,6 +29,11 @@ module tb_csr;
   atc_status_t atc_stat;
   logic [31:0] pri_ctrl;
   logic [31:0] pri_status;
+  logic [31:0] p2p_ctrl;
+  logic [63:0] p2p_base, p2p_limit;
+  logic [31:0] ecc_ctrl;
+  logic [15:0] ecc_corr_cnt;
+  logic        ecc_corr_evt, ecc_uncorr_evt, ecc_inj_done;
 
   csr_block #(.NUM_RD_CH(NRD), .NUM_WR_CH(NWR), .APB_AW(AW)) dut (
     .csr_clk(clk), .csr_rst_n(rst_n),
@@ -38,7 +43,11 @@ module tb_csr;
     .rd_engine_en(rd_en), .wr_engine_en(wr_en), .soft_reset(soft_reset),
     .ats_ctrl_o(ats_ctrl), .atc_inval_o(atc_inval),
     .atc_inval_pulse_o(atc_inval_pulse), .atc_stat_i(atc_stat),
-    .pri_ctrl_o(pri_ctrl), .pri_status_i(pri_status)
+    .pri_ctrl_o(pri_ctrl), .pri_status_i(pri_status),
+    .p2p_ctrl_o(p2p_ctrl), .p2p_base_o(p2p_base), .p2p_limit_o(p2p_limit),
+    .ecc_ctrl_o(ecc_ctrl), .p2p_stat_i(32'h0001_0002),
+    .ecc_corr_cnt_i(16'h0007), .ecc_corr_evt_i(1'b0),
+    .ecc_uncorr_evt_i(1'b0), .ecc_inj_done_i(1'b0)
   );
 
   // sticky doorbell capture

@@ -82,7 +82,7 @@ Maintains Linux `dmaengine` compatibility via an **eDMA/HDMA-compatible register
 │   ├── m1_paa_contract.md       # DWC PCIe Application Adapter signal mapping
 │   ├── m1_ats_pri_microspec.md  # ATS/PASID/PRI micro-architecture & FSMs
 │   └── superpowers/             # Design specs and implementation plans
-│       ├── specs/               # Milestone M3, M4 and M5 design specifications
+│       ├── specs/               # Milestone M3–M6 design specifications
 │       └── plans/               # Task-by-task executable implementation plans
 ├── rtl/
 │   ├── dma_pkg.sv               # Parameters, enums, structs, and synthesizable bus types
@@ -92,6 +92,7 @@ Maintains Linux `dmaengine` compatibility via an **eDMA/HDMA-compatible register
 │   │   ├── dma_channel.sv       # Channel engine (Reg-mode, SG linked-list, Reorder Buffer)
 │   │   ├── chan_arbiter.sv      # WRR request arbiter & tag-sliced completion demux
 │   │   ├── ats_pri_subsys.sv    # 64-entry ATC device TLB & ATS Translation Agent FSM
+│   │   ├── ecc_secded_pkg.sv    # SECDED codec package (encode/decode + width adapters)
 │   │   └── dwc_paa.sv           # Synopsys DWC adapter shim (standalone/optional)
 │   └── if/                      # SystemVerilog interface contracts
 │       ├── pcie_req_if.sv       # Vendor-neutral PCIe requester/completion interface
@@ -107,7 +108,8 @@ Maintains Linux `dmaengine` compatibility via an **eDMA/HDMA-compatible register
     ├── tb_m2.sv                 # Milestone M2 end-to-end directed testbench (7 tests)
     ├── tb_m3.sv                 # Milestone M3 linked-list & multi-channel testbench (7 tests)
     ├── tb_m4.sv                 # Milestone M4 ATS, PASID datapath & ATC testbench (7 tests)
-    └── tb_m5.sv                 # Milestone M5 PRI suspend/resume & isolation testbench (7 tests)
+    ├── tb_m5.sv                 # Milestone M5 PRI suspend/resume & isolation testbench (7 tests)
+    └── tb_m6.sv                 # Milestone M6 stream, P2P & ECC testbench (9 tests)
 ```
 
 ---
@@ -412,6 +414,97 @@ verilator --binary -sv --timing -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM
 - sim/tb_m5.sv:693: Verilog $finish
 ```
 
+### 6. Milestone M6 Stream, P2P & ECC Simulation (`make sim-m6`)
+
+```bash
+$ make sim-m6
+verilator --binary -sv --timing -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM \
+  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
+  rtl/dma_pkg.sv rtl/blocks/ecc_secded_pkg.sv rtl/blocks/dma_channel.sv rtl/blocks/chan_arbiter.sv rtl/blocks/ats_pri_subsys.sv rtl/blocks/csr_block.sv rtl/dma_top.sv sim/axi_ram.sv sim/tb_m6.sv --top-module tb_m6 -o tb_m6
+make[1]: Entering directory '/home/user/repo/dma_cl/obj_dir'
+make[1]: Nothing to be done for 'default'.
+make[1]: Leaving directory '/home/user/repo/dma_cl/obj_dir'
+- V e r i l a t i o n   R e p o r t: Verilator 5.054 2026-11-01 rev conda-forge build 
+- Verilator: Built from 0.000 MB sources in 0 modules, into 0.000 MB in 0 C++ files needing 0.000 MB
+- Verilator: Walltime 0.019 s (elab=0.000, cvt=0.000, bld=0.018); cpu 0.001 s on 1 threads; allocated 11.148 MB
+=======================================================
+ [tb_m6] Starting Milestone M6 Verification Suite...
+=======================================================
+
+--- Test 1: C2H Parked Mid-Burst Isolation ---
+  [OK]   ch5 IRQ = 00000001
+  [OK]   ch4 CH_STATUS.state = 00000003
+  [OK]   ch4 still suspended = 00000001
+  [OK]   ch4 IRQ = 00000001
+  [OK]   ch4 512B in order after resume = 00000000
+  [OK]   ch5 512B while ch4 parked = 00000000
+
+--- Test 2: Stream Out Framing ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   one stream beat = 00000001
+  [OK]   stream data byte 0 = 00000050
+  [OK]   stream data byte 63 = 0000008f
+  [OK]   stream TKEEP full = ffffffff
+  [OK]   stream TLAST = 00000001
+  [OK]   stream TUSER seed = 0000beef
+  [OK]   AXI-MM idle in stream mode = 00000000
+
+--- Test 3: Stream Out Backpressure ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   beat delivered once = 00000001
+  [OK]   beat data intact after stall = 00000090
+  [OK]   single TLAST after stall = 00000001
+
+--- Test 4: Stream In ---
+  [OK]   ch4 IRQ = 00000001
+  [OK]   streamed byte 0 into host = 00000010
+  [OK]   streamed byte 63 into host = 0000004f
+
+--- Test 5: Stream In Framing Violation ---
+  [OK]   ch4 IRQ = 00000001
+  [OK]   stream frame error = 0000000c
+  [OK]   frame abort IRQ = 00000001
+  [OK]   frame no done IRQ = 00000000
+
+--- Test 6: P2P Window Bypass ---
+  [OK]   ch5 IRQ = 00000001
+  [OK]   P2P byte 0 in host = 000000e0
+  [OK]   P2P byte 63 in host = 0000001f
+  [OK]   P2P request untranslated = 00000000
+  [OK]   P2P request no-snoop = 00000001
+  [OK]   no ATS request for P2P = 00000000
+  [OK]   P2P hit count = 00000001
+  [OK]   P2P status enable = 00000001
+
+--- Test 7: ECC Single-Bit ATC ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   ch0 IRQ = 00000001
+  [OK]   ATC single corrected count = 00000001
+  [OK]   ECC corr sticky = 00000001
+  [OK]   ECC no uncorrectable = 00000000
+  [OK]   no channel error on corrected ECC = 00000000
+
+--- Test 8: ECC Double-Bit PRI Context ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   PRI ctx ECC abort code = 00000007
+  [OK]   ECC uncorrectable sticky = 00000001
+  [OK]   PRI ctx freed after ECC abort = 00000000
+
+--- Test 9: ECC Double-Bit Reorder RAM ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   reorder ECC abort code = 00000007
+  [OK]   reorder uncorrectable sticky = 00000001
+
+=======================================================
+ [tb_m6] ALL TESTS PASSED (0 errors)
+=======================================================
+
+- sim/tb_m6.sv:803: Verilog $finish
+- S i m u l a t i o n   R e p o r t: Verilator 5.054 2026-11-01
+- Verilator: $finish at 4ns; walltime 0.407 s; speed 10.944 ns/s
+- Verilator: cpu 0.407 s on 1 threads; allocated 14 MB
+```
+
 ---
 
 ## Quickstart & Commands
@@ -444,8 +537,11 @@ make sim-m4
 # Run Milestone M5 PRI suspend/resume & channel isolation simulation (7 tests)
 make sim-m5
 
+# Run Milestone M6 stream, P2P & ECC simulation (9 tests)
+make sim-m6
+
 # Run full regression suite (all lint + all simulations)
-make clean && make lint && make lint-if && make sim-csr && make sim-m2 && make sim-m3 && make sim-m4 && make sim-m5
+make clean && make lint && make lint-if && make sim-csr && make sim-m2 && make sim-m3 && make sim-m4 && make sim-m5 && make sim-m6
 
 # Clean generated build and simulation directories
 make clean
@@ -461,7 +557,7 @@ make clean
 - [x] **M3**: RTL: Linked-list descriptor engine + tag manager + reorder buffer + multi-channel arbiter (8 channels, WRR QoS, out-of-order completion reassembly)
 - [x] **M4**: RTL: ATS + PASID datapath + 64-entry ATC (device TLB) + invalidation engine + permission check fault isolation
 - [x] **M5**: RTL: PRI page-fault suspend/resume FSM + per-channel fault isolation
-- [ ] **M6**: RTL: AXI4-Stream extension + P2P + ECC/error handling
+- [x] **M6**: RTL: AXI4-Stream extension + P2P + ECC/error handling
 - [ ] **M7**: RTL: 1024-bit straddle datapath & BDP/SVM latency tuning
 
 ---
@@ -476,6 +572,6 @@ make clean
 | **M3** | Done | [`docs/superpowers/specs/2026-10-23-milestone-m3-linked-list-reorder-design.md`](docs/superpowers/specs/2026-10-23-milestone-m3-linked-list-reorder-design.md) | [`docs/superpowers/plans/2026-10-23-milestone-m3-linked-list-reorder.md`](docs/superpowers/plans/2026-10-23-milestone-m3-linked-list-reorder.md) | Autonomous hardware descriptor fetch FSM, chained lists (`LLP=1`), cyclic ring buffers (`TCB=1`), tag-managed Reorder Buffer (ROB) supporting RCB-split and out-of-order completions, scaling to 8 channels, Deficit-WRR request arbiter with QoS weights, tag slicing (`tag[9:7]`). |
 | **M4** | Done | [`docs/superpowers/specs/2026-10-23-milestone-m4-ats-pasid-atc-design.md`](docs/superpowers/specs/2026-10-23-milestone-m4-ats-pasid-atc-design.md) | [`docs/superpowers/plans/2026-10-23-milestone-m4-ats-pasid-atc.md`](docs/superpowers/plans/2026-10-23-milestone-m4-ats-pasid-atc.md) | Centralized 64-entry fully-associative ATC device TLB (1-cycle hit path), tag lookup on `{pasid_en, pasid, vpn}`, Translation Agent FSM with request skid buffer issuing ATS requests on miss, physical address replacement (`AT=10b`), single-cycle invalidation engine (CSR + Host IOMMU), permission check and fault abortion with `ERR_ATS_FAIL` (`4'h8`), CDC abort pulse stretcher. |
 | **M5** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md`](docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m5-pri-fault-isolation.md`](docs/superpowers/plans/2026-12-02-milestone-m5-pri-fault-isolation.md) | Fault-context table (64) with whole-channel suspend gating, PRG-index matching, PRI_CTRL timeout, ERR_PRI_FAIL/ERR_PRI_TIMEOUT, ST_SUSPEND reporting |
-| **M6** | Planned | *Pending design phase* | *Pending design phase* | AXI4-Stream extension datapath, Peer-to-Peer (P2P) transfers, ECC generation/checking and SECDED error reporting. |
+| **M6** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m6-stream-p2p-ecc-design.md`](docs/superpowers/specs/2026-12-02-milestone-m6-stream-p2p-ecc-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m6-stream-p2p-ecc.md`](docs/superpowers/plans/2026-12-02-milestone-m6-stream-p2p-ecc.md) | Dual-mode AXI4-Stream device port per channel (`STREAM_CTRL`: TDATA/TKEEP/TLAST/TUSER, AXI-MM idle), P2P BAR window bypass with `no_snoop` and no ATS lookup, per-channel arbiter `ch_block` (releasing a parked burst lock via the `*_d` fallback), SECDED codec package over ATC/PRI-context/reorder SRAMs with one-shot injection, live scrub, `ERR_ECC_UNCORR` abort, `ERR_ST_FRAME` (`4'hC`), CSR P2P/ECC block and CDC event stretchers. |
 | **M7** | Planned | *Pending design phase* | *Pending design phase* | 1024-bit straddle datapath architecture, Bandwidth-Delay Product (BDP) buffer sizing, and SVM end-to-end latency tuning. |
 

@@ -39,7 +39,17 @@ module csr_block #(
   input  dma_pkg::atc_status_t atc_stat_i,
   // PRI engine controls & status (M5)
   output logic [31:0]       pri_ctrl_o,
-  input  logic [31:0]       pri_status_i
+  input  logic [31:0]       pri_status_i,
+  // P2P window / ECC (M6)
+  output logic [31:0]       p2p_ctrl_o,
+  output logic [63:0]       p2p_base_o,
+  output logic [63:0]       p2p_limit_o,
+  output logic [31:0]       ecc_ctrl_o,
+  input  logic [31:0]       p2p_stat_i,
+  input  logic [15:0]       ecc_corr_cnt_i,
+  input  logic              ecc_corr_evt_i,
+  input  logic              ecc_uncorr_evt_i,
+  input  logic              ecc_inj_done_i
 );
   import dma_pkg::*;
 
@@ -111,6 +121,13 @@ module csr_block #(
   localparam logic [11:0] E_PRI_CTRL      = 12'h310;
   localparam logic [11:0] E_PRI_STATUS    = 12'h314;
   localparam logic [11:0] E_P2P_CTRL      = 12'h320;
+  localparam logic [11:0] E_P2P_BASE_LO   = 12'h324;
+  localparam logic [11:0] E_P2P_BASE_HI   = 12'h328;
+  localparam logic [11:0] E_P2P_LIMIT_LO  = 12'h32C;
+  localparam logic [11:0] E_P2P_LIMIT_HI  = 12'h330;
+  localparam logic [11:0] E_P2P_STATUS    = 12'h334;
+  localparam logic [11:0] E_ECC_CTRL      = 12'h338;
+  localparam logic [11:0] E_ECC_STATUS    = 12'h33C;
   // sized range ends (width-clean comparisons)
   localparam logic [11:0] E_RD_STREAM_END = E_RD_STREAM + 12'(NUM_RD_CH*4);
   localparam logic [11:0] E_WR_STREAM_END = E_WR_STREAM + 12'(NUM_WR_CH*4);
@@ -132,6 +149,10 @@ module csr_block #(
   // ==========================================================================
   logic        rd_engine_en_r, wr_engine_en_r, soft_reset_r;
   logic [31:0] ats_ctrl_r, atc_inval_r, pri_ctrl_r, p2p_ctrl_r;
+  logic [31:0] p2p_base_lo_r, p2p_base_hi_r, p2p_limit_lo_r, p2p_limit_hi_r;
+  logic [31:0] ecc_ctrl_r;
+  logic        ecc_armed_r;
+  logic        ecc_uncorr_sticky, ecc_corr_sticky;
   logic        atc_inval_pulse_r;
 
   logic        ch_en_r        [NUM_CH];
@@ -224,6 +245,10 @@ module csr_block #(
     if (!csr_rst_n) begin
       rd_engine_en_r <= 1'b0; wr_engine_en_r <= 1'b0; soft_reset_r <= 1'b0;
       ats_ctrl_r <= '0; atc_inval_r <= '0; pri_ctrl_r <= '0; p2p_ctrl_r <= '0;
+      p2p_base_lo_r <= '0; p2p_base_hi_r <= '0;
+      p2p_limit_lo_r <= '0; p2p_limit_hi_r <= '0;
+      ecc_ctrl_r <= 32'h0000_0001; // ECC checking on by default (NFR-3)
+      ecc_armed_r <= 1'b0;
       atc_inval_pulse_r <= 1'b0;
       for (int g = 0; g < NUM_CH; g++) begin
         ch_en_r[g] <= 1'b0; prefetch_r[g] <= '0; handshake_r[g] <= '0;
@@ -244,6 +269,12 @@ module csr_block #(
       for (int g = 0; g < NUM_CH; g++) db_pulse[g] <= 1'b0;
       soft_reset_r <= 1'b0;
       atc_inval_pulse_r <= do_write && in_ext && (eoff == E_ATC_INVAL) && pwdata[0];
+
+      if (ecc_inj_done_i) begin
+        ecc_armed_r <= 1'b0;
+      end else if (do_write && in_ext && (eoff == E_ECC_CTRL)) begin
+        ecc_armed_r <= pwdata[1];
+      end
 
       // ---- common region writes ----
       if (do_write && in_common) begin
@@ -292,6 +323,11 @@ module csr_block #(
         else if (eoff == E_ATC_INVAL) atc_inval_r <= apply_be(atc_inval_r, pwdata, pstrb);
         else if (eoff == E_PRI_CTRL)  pri_ctrl_r  <= apply_be(pri_ctrl_r, pwdata, pstrb);
         else if (eoff == E_P2P_CTRL)  p2p_ctrl_r  <= apply_be(p2p_ctrl_r, pwdata, pstrb);
+        else if (eoff == E_P2P_BASE_LO)  p2p_base_lo_r  <= apply_be(p2p_base_lo_r, pwdata, pstrb);
+        else if (eoff == E_P2P_BASE_HI)  p2p_base_hi_r  <= apply_be(p2p_base_hi_r, pwdata, pstrb);
+        else if (eoff == E_P2P_LIMIT_LO) p2p_limit_lo_r <= apply_be(p2p_limit_lo_r, pwdata, pstrb);
+        else if (eoff == E_P2P_LIMIT_HI) p2p_limit_hi_r <= apply_be(p2p_limit_hi_r, pwdata, pstrb);
+        else if (eoff == E_ECC_CTRL)  ecc_ctrl_r   <= apply_be(ecc_ctrl_r, pwdata, pstrb);
         else if (ext_stream) stream_ctrl_r[ext_ch] <= apply_be(stream_ctrl_r[ext_ch], pwdata, pstrb);
         else if (ext_pasid)  pasid_r[ext_ch]       <= apply_be(pasid_r[ext_ch], pwdata, pstrb);
       end
@@ -400,9 +436,31 @@ module csr_block #(
       else if (eoff == E_PRI_CTRL)   rdata = pri_ctrl_r;
       else if (eoff == E_PRI_STATUS) rdata = pri_status_i;
       else if (eoff == E_P2P_CTRL)   rdata = p2p_ctrl_r;
+      else if (eoff == E_P2P_BASE_LO)  rdata = p2p_base_lo_r;
+      else if (eoff == E_P2P_BASE_HI)  rdata = p2p_base_hi_r;
+      else if (eoff == E_P2P_LIMIT_LO) rdata = p2p_limit_lo_r;
+      else if (eoff == E_P2P_LIMIT_HI) rdata = p2p_limit_hi_r;
+      else if (eoff == E_P2P_STATUS)   rdata = p2p_stat_i;
+      else if (eoff == E_ECC_CTRL)     rdata = {ecc_ctrl_r[31:2], ecc_armed_r, ecc_ctrl_r[0]};
+      else if (eoff == E_ECC_STATUS)   rdata = {ecc_corr_cnt_i, 14'b0, ecc_corr_sticky, ecc_uncorr_sticky};
       else if (ext_stream)           rdata = stream_ctrl_r[ext_ch];
       else if (ext_pasid)            rdata = pasid_r[ext_ch];
       else rdata = 32'h0;
+    end
+  end
+
+  // ---- ECC status stickies (W1C); injection arm is one-shot ----
+  always_ff @(posedge csr_clk or negedge csr_rst_n) begin
+    if (!csr_rst_n) begin
+      ecc_uncorr_sticky <= 1'b0;
+      ecc_corr_sticky   <= 1'b0;
+    end else begin
+      ecc_uncorr_sticky <= (ecc_uncorr_sticky &&
+                            !(do_write && in_ext && (eoff == E_ECC_STATUS) && pwdata[0])) ||
+                           ecc_uncorr_evt_i;
+      ecc_corr_sticky   <= (ecc_corr_sticky &&
+                            !(do_write && in_ext && (eoff == E_ECC_STATUS) && pwdata[1])) ||
+                           ecc_corr_evt_i;
     end
   end
 
@@ -419,6 +477,10 @@ module csr_block #(
   assign soft_reset        = soft_reset_r;
   assign ats_ctrl_o        = ats_ctrl_r;
   assign pri_ctrl_o        = pri_ctrl_r;
+  assign p2p_ctrl_o        = p2p_ctrl_r;
+  assign p2p_base_o        = {p2p_base_hi_r, p2p_base_lo_r};
+  assign p2p_limit_o       = {p2p_limit_hi_r, p2p_limit_lo_r};
+  assign ecc_ctrl_o        = {ecc_ctrl_r[31:2], ecc_armed_r, ecc_ctrl_r[0]};
   assign atc_inval_o       = atc_inval_r;
   assign atc_inval_pulse_o = atc_inval_pulse_r;
 

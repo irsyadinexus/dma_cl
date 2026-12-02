@@ -10,7 +10,7 @@ burst-lock head-of-line block that M5's isolation test could not reach. Verified
 **Architecture:** Stream mode taps the existing per-segment data paths in `dma_channel.sv`
 (commit engine for H2C, segment FIFO for C2H) instead of the AXI-MM master. P2P is a window
 comparator in `ats_pri_subsys.sv` that can bypass ATS and set the no-snoop attribute. SECDED
-is one combinational block (`ecc_secded.sv`) instantiated at every SRAM read/write port;
+is one codec package (`ecc_secded_pkg.sv`) called at every SRAM read/write port;
 double-bit errors abort the owning channel with `ERR_ECC_UNCORR`.
 
 **Tech Stack:** SystemVerilog (IEEE 1800-2012), Verilator 5.054, GNU Make.
@@ -69,20 +69,23 @@ double-bit errors abort the owning channel with `ERR_ECC_UNCORR`.
 - [ ] No other type changes; `pri_ctx_t`, `axis_data_t`, `dev_mode_e` are reused.
 - [ ] Verify: `make lint`.
 
-### Task 3: SECDED block
+### Task 3: SECDED codec package
 
-**Files:** new `rtl/blocks/ecc_secded.sv`
+**Files:** new `rtl/blocks/ecc_secded_pkg.sv`
 
-- [ ] `module ecc_secded #(parameter int unsigned W = 64)` with ports `din`, `parity_in`,
-      `inj_single`, `inj_double`, `dout`, `parity_out`, `err_single`, `err_double` (§5.2).
-- [ ] Derive `localparam int unsigned ECC_BITS = $clog2(W) + 2;` (`$clog2(W)+1` Hamming positions plus
-      overall parity) and lay out `{data, check}` accordingly.
-- [ ] Decode: syndrome from stored check bits, overall-parity check; single-bit →
-      `dout = din ^ (1 << syndrome)`, `err_single = 1`, `parity_out` recomputed; double-bit →
-      `err_double = 1`, `dout = din` (caller must not consume it).
-- [ ] Injection muxes: `inj_double` flips bits 0 and 1 of the assembled codeword,
-      `inj_single` flips bit 0 (only one may be active; `inj_double` wins).
-- [ ] Verify: elaboration through `make lint` (block is instantiated in tasks 5–7).
+- [ ] `package ecc_secded_pkg` importing `dma_pkg`; `localparam ECC_W = $bits(pri_ctx_t)`
+      (widest protected word), `ECC_BITS = $clog2(ECC_W) + 2`.
+- [ ] `function automatic logic [ECC_BITS-1:0] ecc_encode(input logic [ECC_W-1:0] d)`:
+      place data bits at non-power-of-two codeword positions, then Hamming check bits and one
+      overall parity bit.
+- [ ] `function automatic ecc_result_t ecc_decode(d, p, inj_single, inj_double)` returning
+      `{err_double, err_single, parity, data}`: single-bit → corrected data + fresh parity +
+      `err_single`; double-bit → `err_double`, data not to be consumed.
+- [ ] Injection muxes: `inj_double` flips bits 0 and 1 of the assembled codeword after storage,
+      `inj_single` flips bit 0 (`inj_double` wins).
+- [ ] Zero-padding adapters `atc_encode/atc_decode`, `pri_encode/pri_decode`,
+      `beat_encode/beat_decode` so call sites never cast widths.
+- [ ] Verify: `make lint`.
 
 ### Task 4: CSR additions
 
@@ -152,7 +155,7 @@ double-bit errors abort the owning channel with `ERR_ECC_UNCORR`.
 **Files:** `rtl/blocks/ats_pri_subsys.sv`
 
 - [ ] Store `{parity, data}` alongside each structure: `atc_parity[ATC_ENTRIES]`,
-      `pri_ctx_parity[PRI_CONTEXTS]`; instantiate `ecc_secded` encode on every write
+      `pri_ctx_parity[PRI_CONTEXTS]`; call `pri_encode` on every write
       (ATC fill/scrub, context allocate/update) and decode on every read (lookup loop,
       context use).
 - [ ] ATC lookup: single-bit → correct, rewrite corrected entry with fresh parity, count;

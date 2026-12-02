@@ -23,13 +23,21 @@ module dma_channel #(
   input  logic                   st_o_ready,
   input  dma_pkg::axis_data_t    st_i,
   output logic                   st_i_ready,
+  // ECC control (from CSR, M6)
+  input  logic [31:0]            ecc_ctrl,
   // Shared PCIe Requester / Completion
   output dma_pkg::pcie_req_bus_t req,
   input  logic                   req_ready,
   input  dma_pkg::pcie_cpl_bus_t cpl,
-  output logic                   cpl_ready
+  output logic                   cpl_ready,
+  // Per-channel fault side-band (stream framing / ECC, M6)
+  output logic                   fault_req_o,
+  output dma_pkg::err_code_e     fault_code_o,
+  output logic                   ecc_corr_o,
+  output logic                   ecc_inj_fired_o
 );
   import dma_pkg::*;
+  import ecc_secded_pkg::*;
 
   localparam int STRB_W = DATA_WIDTH / 8; // 64 bytes per beat
 
@@ -47,9 +55,25 @@ module dma_channel #(
   wire [12:0] seg_len = (seg_len_calc > 13'd512) ? 13'd512 : seg_len_calc;
   wire [7:0]  burst_len = 8'((seg_len + 13'd63) >> 6) - 8'd1;
 
-  // Stream tie-offs in M2
-  assign st_o       = '0;
-  assign st_i_ready = 1'b0;
+  // Per-channel fault / ECC event side-band (driven inside the active generate
+  // branch, which exists exactly once per instance).
+  logic        fault_req_r;
+  err_code_e   fault_code_r;
+  logic        ecc_corr_r;
+  logic        ecc_inj_fired_r;
+
+  assign fault_req_o     = fault_req_r;
+  assign fault_code_o    = fault_code_r;
+  assign ecc_corr_o      = ecc_corr_r;
+  assign ecc_inj_fired_o = ecc_inj_fired_r;
+
+  // Test-hook injection: one selected block, single or double bit, one shot.
+  wire ecc_chk_en  = ecc_ctrl[0];
+  wire inj_st      = ecc_chk_en && ecc_ctrl[1] && !ecc_ctrl[2];
+  wire inj_db      = ecc_chk_en && ecc_ctrl[1] &&  ecc_ctrl[2];
+  wire inj_reorder = (ecc_ctrl[4:3] == 2'd2);
+  wire reorder_inj_s = inj_st && inj_reorder;
+  wire reorder_inj_d = inj_db && inj_reorder;
 
   generate
     if (!IS_WRITE) begin : g_h2c
@@ -67,6 +91,7 @@ module dma_channel #(
 
       tag_entry_t scoreboard [TAGS_PER_CH];
       logic [DATA_WIDTH-1:0] reorder_ram [REORDER_BEATS];
+      logic [ECC_BITS-1:0]   reorder_parity [REORDER_BEATS];
 
       logic [$clog2(TAGS_PER_CH)-1:0] alloc_tag_ptr;
       logic [$clog2(TAGS_PER_CH)-1:0] commit_tag_ptr;
@@ -74,8 +99,8 @@ module dma_channel #(
       logic [31:0] total_xfer_bytes;
       logic [3:0]  done_cnt;
 
-      typedef enum logic [1:0] {
-        C_IDLE, C_AW, C_W, C_BRESP
+      typedef enum logic [2:0] {
+        C_IDLE, C_AW, C_W, C_BRESP, C_ST
       } commit_state_e;
       commit_state_e c_state;
       logic [7:0] commit_beat_cnt;
@@ -104,12 +129,24 @@ module dma_channel #(
       wire is_desc_cpl = (cpl.meta.tag == {CH_ID[2:0], 7'h7F});
       wire [$clog2(TAGS_PER_CH)-1:0] cpl_local_tag = cpl.meta.tag[$clog2(TAGS_PER_CH)-1:0];
 
-      always_ff @(posedge core_clk) begin
-        if (cpl.valid && cpl_ready && !is_desc_cpl) begin
-          int unsigned wr_idx;
-          wr_idx = int'(scoreboard[cpl_local_tag].ram_slot_offset) +
-                   (int'(scoreboard[cpl_local_tag].bytes_received) >> 6);
-          reorder_ram[7'(wr_idx)] <= cpl.rdata;
+      // ECC-protected reorder read for the beat the commit engine consumes next
+      wire [6:0] commit_rd_off = ((c_state == C_W) || (c_state == C_ST)) ?
+                                 7'(commit_beat_cnt + 1'b1) : 7'd0;
+      wire [6:0] commit_rd_slot = 7'(scoreboard[commit_tag_ptr].ram_slot_offset + commit_rd_off);
+      wire       commit_rd_active = (c_state == C_IDLE) || (c_state == C_AW) ||
+                                    (c_state == C_W)    || (c_state == C_ST);
+      logic [DATA_WIDTH-1:0] commit_rd_data;
+      logic                  commit_rd_s, commit_rd_d;
+
+      always_comb begin
+        commit_rd_data = reorder_ram[commit_rd_slot];
+        commit_rd_s    = 1'b0;
+        commit_rd_d    = 1'b0;
+        if (commit_rd_active && ecc_chk_en) begin
+          commit_rd_data = beat_decode(reorder_ram[commit_rd_slot],
+                                       reorder_parity[commit_rd_slot],
+                                       reorder_inj_s, reorder_inj_d,
+                                       commit_rd_s, commit_rd_d);
         end
       end
 
@@ -142,8 +179,16 @@ module dma_channel #(
           req.wdata        <= '0;
           req.wlast        <= 1'b0;
           mm_m2s           <= '0;
+          st_o             <= '0;
+          fault_req_r      <= 1'b0;
+          fault_code_r     <= ERR_NONE;
+          ecc_corr_r       <= 1'b0;
+          ecc_inj_fired_r  <= 1'b0;
           for (int i = 0; i < TAGS_PER_CH; i++) begin
             scoreboard[i] <= '0;
+          end
+          for (int i = 0; i < REORDER_BEATS; i++) begin
+            reorder_parity[i] <= '0;
           end
         end else if (!ctrl.enable) begin
           ch_state_r    <= ST_IDLE;
@@ -155,8 +200,12 @@ module dma_channel #(
           done_cnt      <= '0;
           req.valid     <= 1'b0;
           c_state       <= C_IDLE;
+          st_o.tvalid    <= 1'b0;
         end else begin
           // IRQ strobe
+          fault_req_r     <= 1'b0;
+          ecc_corr_r      <= 1'b0;
+          ecc_inj_fired_r <= 1'b0;
           if (done_cnt != 0) begin
             done_cnt   <= done_cnt - 1'b1;
             done_irq_r <= 1'b1;
@@ -166,6 +215,11 @@ module dma_channel #(
 
           // Completion status update in scoreboard (data completions)
           if (cpl.valid && cpl_ready && !is_desc_cpl) begin
+            int unsigned ram_wr_idx;
+            ram_wr_idx = int'(scoreboard[cpl_local_tag].ram_slot_offset) +
+                         (int'(scoreboard[cpl_local_tag].bytes_received) >> 6);
+            reorder_ram[7'(ram_wr_idx)]    <= cpl.rdata;
+            reorder_parity[7'(ram_wr_idx)] <= beat_encode(cpl.rdata);
             if (scoreboard[cpl_local_tag].state == TAG_WAIT_CPL) begin
               scoreboard[cpl_local_tag].bytes_received <= scoreboard[cpl_local_tag].bytes_received + 13'd64;
               if ((scoreboard[cpl_local_tag].bytes_received + 13'd64 >= scoreboard[cpl_local_tag].expected_bytes) || cpl.meta.last) begin
@@ -315,21 +369,63 @@ module dma_channel #(
             C_IDLE: begin
               if (scoreboard[commit_tag_ptr].state == TAG_COMMITTED) begin
                 commit_burst_len <= 8'((scoreboard[commit_tag_ptr].expected_bytes + 13'd63) >> 6) - 8'd1;
-                mm_m2s.awaddr    <= scoreboard[commit_tag_ptr].dar;
-                mm_m2s.awlen     <= 8'((scoreboard[commit_tag_ptr].expected_bytes + 13'd63) >> 6) - 8'd1;
-                mm_m2s.awsize    <= 3'b110; // 64 bytes
-                mm_m2s.awburst   <= 2'b01;  // INCR
-                mm_m2s.awvalid   <= 1'b1;
                 commit_beat_cnt  <= '0;
-                c_state          <= C_AW;
+                if (ctrl.mode == DEV_AXI_ST) begin
+                  if (commit_rd_d) begin
+                    // Uncorrectable reorder error: drop the beat and abort.
+                    fault_req_r  <= 1'b1;
+                    fault_code_r <= ERR_ECC_UNCORR;
+                    ecc_inj_fired_r <= reorder_inj_s || reorder_inj_d;
+                    scoreboard[commit_tag_ptr].state <= TAG_FREE;
+                    commit_tag_ptr <= commit_tag_ptr + 1'b1;
+                    h_fsm          <= H_IDLE;
+                    ch_state_r     <= ST_ERROR;
+                    c_state        <= C_IDLE;
+                  end else begin
+                    if (commit_rd_s) begin
+                      ecc_corr_r <= 1'b1;
+                      reorder_ram[commit_rd_slot]    <= commit_rd_data;
+                      reorder_parity[commit_rd_slot] <= beat_encode(commit_rd_data);
+                    end
+                    ecc_inj_fired_r <= reorder_inj_s || reorder_inj_d;
+                    st_o.tvalid <= 1'b1;
+                    st_o.tdata  <= commit_rd_data;
+                    st_o.tkeep  <= '1;
+                    st_o.tlast  <= (scoreboard[commit_tag_ptr].expected_bytes <= 13'd64) &&
+                                  (rem_bytes <= 32'(scoreboard[commit_tag_ptr].expected_bytes));
+                    st_o.tuser  <= {16'h0, ctrl.stream_user};
+                    c_state    <= C_ST;
+                  end
+                end else begin
+                  mm_m2s.awaddr    <= scoreboard[commit_tag_ptr].dar;
+                  mm_m2s.awlen     <= 8'((scoreboard[commit_tag_ptr].expected_bytes + 13'd63) >> 6) - 8'd1;
+                  mm_m2s.awsize    <= 3'b110; // 64 bytes
+                  mm_m2s.awburst   <= 2'b01;  // INCR
+                  mm_m2s.awvalid   <= 1'b1;
+                  c_state          <= C_AW;
+                end
               end
             end
 
             C_AW: begin
-              if (mm_m2s.awvalid && mm_s2m.awready) begin
+              if (commit_rd_d) begin
+                fault_req_r  <= 1'b1;
+                fault_code_r <= ERR_ECC_UNCORR;
                 mm_m2s.awvalid <= 1'b0;
+                scoreboard[commit_tag_ptr].state <= TAG_FREE;
+                commit_tag_ptr <= commit_tag_ptr + 1'b1;
+                h_fsm          <= H_IDLE;
+                ch_state_r     <= ST_ERROR;
+                c_state        <= C_IDLE;
+              end else if (mm_m2s.awvalid && mm_s2m.awready) begin
+                mm_m2s.awvalid <= 1'b0;
+                if (commit_rd_s) begin
+                  ecc_corr_r <= 1'b1;
+                  reorder_ram[commit_rd_slot]    <= commit_rd_data;
+                  reorder_parity[commit_rd_slot] <= beat_encode(commit_rd_data);
+                end
                 // Output first data beat
-                mm_m2s.wdata   <= reorder_ram[scoreboard[commit_tag_ptr].ram_slot_offset];
+                mm_m2s.wdata   <= commit_rd_data;
                 mm_m2s.wstrb   <= '1;
                 mm_m2s.wvalid  <= 1'b1;
                 mm_m2s.wlast   <= (commit_burst_len == 0);
@@ -338,7 +434,18 @@ module dma_channel #(
             end
 
             C_W: begin
-              if (mm_m2s.wvalid && mm_s2m.wready) begin
+              if (mm_m2s.wvalid && commit_rd_d) begin
+                // Uncorrectable error on the next commit beat: abort the channel.
+                fault_req_r  <= 1'b1;
+                fault_code_r <= ERR_ECC_UNCORR;
+                mm_m2s.wvalid <= 1'b0;
+                mm_m2s.wlast  <= 1'b0;
+                scoreboard[commit_tag_ptr].state <= TAG_FREE;
+                commit_tag_ptr <= commit_tag_ptr + 1'b1;
+                h_fsm          <= H_IDLE;
+                ch_state_r     <= ST_ERROR;
+                c_state        <= C_IDLE;
+              end else if (mm_m2s.wvalid && mm_s2m.wready) begin
                 if (commit_beat_cnt == commit_burst_len) begin
                   mm_m2s.wvalid <= 1'b0;
                   mm_m2s.wlast  <= 1'b0;
@@ -346,7 +453,12 @@ module dma_channel #(
                   c_state       <= C_BRESP;
                 end else begin
                   commit_beat_cnt <= commit_beat_cnt + 1'b1;
-                  mm_m2s.wdata    <= reorder_ram[7'(scoreboard[commit_tag_ptr].ram_slot_offset + 7'(commit_beat_cnt) + 7'd1)];
+                  if (commit_rd_s) begin
+                    ecc_corr_r <= 1'b1;
+                    reorder_ram[commit_rd_slot]    <= commit_rd_data;
+                    reorder_parity[commit_rd_slot] <= beat_encode(commit_rd_data);
+                  end
+                  mm_m2s.wdata    <= commit_rd_data;
                   mm_m2s.wvalid   <= 1'b1;
                   mm_m2s.wlast    <= (commit_beat_cnt + 1'b1 == commit_burst_len);
                 end
@@ -386,6 +498,58 @@ module dma_channel #(
               end
             end
 
+            C_ST: begin
+              if (st_o.tvalid && commit_rd_d) begin
+                fault_req_r  <= 1'b1;
+                fault_code_r <= ERR_ECC_UNCORR;
+                st_o.tvalid    <= 1'b0;
+                scoreboard[commit_tag_ptr].state <= TAG_FREE;
+                commit_tag_ptr <= commit_tag_ptr + 1'b1;
+                h_fsm          <= H_IDLE;
+                ch_state_r     <= ST_ERROR;
+                c_state        <= C_IDLE;
+              end else if (st_o.tvalid && st_o_ready) begin
+                if (commit_beat_cnt == commit_burst_len) begin
+                  st_o.tvalid <= 1'b0;
+                  st_o.tlast  <= 1'b0;
+                  bytes_xferred_r <= bytes_xferred_r + 64'(scoreboard[commit_tag_ptr].expected_bytes);
+                  rem_bytes       <= (rem_bytes > 32'(scoreboard[commit_tag_ptr].expected_bytes)) ?
+                                     rem_bytes - 32'(scoreboard[commit_tag_ptr].expected_bytes) : 32'd0;
+                  scoreboard[commit_tag_ptr].state <= TAG_FREE;
+                  commit_tag_ptr <= commit_tag_ptr + 1'b1;
+                  if (rem_bytes <= 32'(scoreboard[commit_tag_ptr].expected_bytes)) begin
+                    if (elem_lie) begin
+                      done_cnt   <= 4'd10;
+                      done_irq_r <= 1'b1;
+                    end
+                    if (in_ll_mode) begin
+                      llp_ptr    <= llp_ptr + 64'd24;
+                      ch_state_r <= ST_FETCH;
+                      h_fsm      <= H_FETCH_REQ;
+                      c_state    <= C_IDLE;
+                    end else begin
+                      done_cnt   <= 4'd10;
+                      ch_state_r <= ST_IDLE;
+                      h_fsm      <= H_IDLE;
+                      c_state    <= C_IDLE;
+                    end
+                  end else begin
+                    c_state <= C_IDLE;
+                  end
+                end else begin
+                  commit_beat_cnt <= commit_beat_cnt + 1'b1;
+                  if (commit_rd_s) begin
+                    ecc_corr_r <= 1'b1;
+                    reorder_ram[commit_rd_slot]    <= commit_rd_data;
+                    reorder_parity[commit_rd_slot] <= beat_encode(commit_rd_data);
+                  end
+                  st_o.tdata <= commit_rd_data;
+                  st_o.tlast <= (commit_beat_cnt + 1'b1 == commit_burst_len) &&
+                               (rem_bytes <= 32'(scoreboard[commit_tag_ptr].expected_bytes));
+                end
+              end
+            end
+
             default: c_state <= C_IDLE;
           endcase
         end
@@ -395,14 +559,16 @@ module dma_channel #(
       // C2H (Write Channel): Device Local Memory -> Host
       // Linked-List Engine & Data Mover
       // ------------------------------------------------------------------------
-      typedef enum logic [2:0] {
-        C_IDLE, C_FETCH_REQ, C_FETCH_WAIT, C_AR, C_STG, C_MWR, C_NEXT
+      typedef enum logic [3:0] {
+        C_IDLE, C_FETCH_REQ, C_FETCH_WAIT, C_AR, C_STG, C_MWR, C_NEXT,
+        C_STSET, C_STFILL
       } c_state_e;
       c_state_e state;
       logic [7:0] r_beats_rem;
       logic [DATA_WIDTH-1:0] fifo_data [8];
       logic [2:0]            fifo_wr_ptr, fifo_rd_ptr;
       logic [3:0]            done_cnt;
+      logic [DATA_WIDTH-1:0] st_fifo_last;
 
       logic [63:0] llp_ptr;
       logic [63:0] last_llp_base;
@@ -438,6 +604,12 @@ module dma_channel #(
           req.wdata       <= '0;
           req.wlast       <= 1'b0;
           mm_m2s          <= '0;
+          st_i_ready      <= 1'b0;
+          st_fifo_last    <= '0;
+          fault_req_r     <= 1'b0;
+          fault_code_r    <= ERR_NONE;
+          ecc_corr_r      <= 1'b0;
+          ecc_inj_fired_r <= 1'b0;
         end else if (!ctrl.enable) begin
           ch_state_r    <= ST_IDLE;
           state         <= C_IDLE;
@@ -447,7 +619,12 @@ module dma_channel #(
           done_irq_r    <= 1'b0;
           done_cnt      <= '0;
           req.valid     <= 1'b0;
+          st_i_ready    <= 1'b0;
         end else begin
+          fault_req_r     <= 1'b0;
+          ecc_corr_r      <= 1'b0;
+          ecc_inj_fired_r <= 1'b0;
+          st_i_ready      <= 1'b0;
           if (done_cnt != 0) begin
             done_cnt   <= done_cnt - 1'b1;
             done_irq_r <= 1'b1;
@@ -475,7 +652,7 @@ module dma_channel #(
                   bytes_xferred_r <= '0;
                   elem_lie        <= ctrl.lie;
                   ch_state_r      <= ST_RUN;
-                  state           <= C_AR;
+                  state           <= (ctrl.mode == DEV_AXI_ST) ? C_STSET : C_AR;
                 end
               end
             end
@@ -526,7 +703,7 @@ module dma_channel #(
                   rem_bytes  <= cpl.rdata[63:32];
                   elem_lie   <= cpl.rdata[CTRL_LIE];
                   ch_state_r <= ST_RUN;
-                  state      <= C_AR;
+                  state      <= (ctrl.mode == DEV_AXI_ST) ? C_STSET : C_AR;
                 end
               end
             end
@@ -614,7 +791,64 @@ module dma_channel #(
                   state      <= C_IDLE;
                 end
               end else begin
-                state <= C_AR;
+                state <= (ctrl.mode == DEV_AXI_ST) ? C_STSET : C_AR;
+              end
+            end
+
+            C_STSET: begin
+              // Stream segment start: same 4KB/512B segmentation as the MM path.
+              ch_state_r  <= ST_RUN;
+              r_beats_rem <= burst_len;
+              fifo_wr_ptr <= '0;
+              fifo_rd_ptr <= '0;
+              state       <= C_STFILL;
+            end
+
+            C_STFILL: begin
+              ch_state_r  <= ST_RUN;
+              st_i_ready  <= 1'b1;
+              if (st_i.tvalid) begin
+                fifo_data[fifo_wr_ptr] <= st_i.tdata;
+                if (r_beats_rem != 0) begin
+                  // Interior beat of the segment: full keep, no TLAST.
+                  if ((st_i.tkeep != '1) || st_i.tlast) begin
+                    st_i_ready   <= 1'b0;
+                    fault_req_r  <= 1'b1;
+                    fault_code_r <= ERR_ST_FRAME;
+                    ch_state_r   <= ST_ERROR;
+                    state        <= C_IDLE;
+                  end else begin
+                    fifo_wr_ptr <= fifo_wr_ptr + 1'b1;
+                    r_beats_rem <= r_beats_rem - 1'b1;
+                  end
+                end else if (st_i.tlast != (rem_bytes <= 32'(seg_len))) begin
+                  // TLAST must mark exactly the final beat of the transfer.
+                  st_i_ready   <= 1'b0;
+                  fault_req_r  <= 1'b1;
+                  fault_code_r <= ERR_ST_FRAME;
+                  ch_state_r   <= ST_ERROR;
+                  state        <= C_IDLE;
+                end else begin
+                  // Segment captured: issue the MWr burst like the MM path does.
+                  st_i_ready       <= 1'b0;
+                  state            <= C_MWR;
+                  req.valid        <= 1'b1;
+                  req.req.is_read  <= 1'b0;
+                  req.req.addr     <= cur_dar;
+                  req.req.len_bytes<= seg_len;
+                  req.req.tag      <= {CH_ID[2:0], 7'b0};
+                  req.req.first_be <= 4'hF;
+                  req.req.last_be  <= 4'hF;
+                  req.req.pasid    <= ctrl.pasid;
+                  req.req.pasid_en <= ctrl.pasid_en;
+                  req.req.tc       <= ctrl.tc;
+                  req.req.relaxed  <= ctrl.ro;
+                  req.req.at       <= AT_UNTRANSLATED;
+                  req.wdata        <= (fifo_wr_ptr == 0) ? st_i.tdata : fifo_data[0];
+                  req.wlast        <= (burst_len == 0);
+                  fifo_rd_ptr      <= 3'd1;
+                  r_beats_rem      <= burst_len;
+                end
               end
             end
 

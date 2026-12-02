@@ -172,30 +172,37 @@ out of scope; the architecture NFR-3 note is satisfied for every SRAM that exist
 
 ### 5.2 Implementation
 
-New combinational block `rtl/blocks/ecc_secded.sv`:
+New codec package `rtl/blocks/ecc_secded_pkg.sv` — functions rather than a module, so one
+codec width (the widest protected word) covers every protected SRAM; narrower words are
+zero-padded by thin adapters and no call site hard-codes widths:
 
 ```systemverilog
-module ecc_secded #(
-  parameter int unsigned W = 64                 // data width
-) (
-  input  logic [W-1:0]        din,
-  input  logic [ECC_BITS-1:0] parity_in,        // stored check bits (decode side)
-  input  logic                inj_single,       // test hook: flip one bit of the word
-  input  logic                inj_double,       // test hook: flip two bits of the word
-  output logic [W-1:0]        dout,             // corrected data
-  output logic [ECC_BITS-1:0] parity_out,       // fresh check bits for the (scrubbed) word
-  output logic                err_single,
-  output logic                err_double
-);
+package ecc_secded_pkg;
+  localparam int unsigned ECC_W    = $bits(pri_ctx_t);   // widest protected word
+  localparam int unsigned ECC_BITS = $clog2(ECC_W) + 2;  // Hamming + overall parity
+  typedef struct packed {
+    logic                err_double;
+    logic                err_single;
+    logic [ECC_BITS-1:0] parity;   // fresh check bits for the scrubbed word
+    logic [ECC_W-1:0]    data;     // corrected data
+  } ecc_result_t;
+  function automatic logic [ECC_BITS-1:0] ecc_encode(input logic [ECC_W-1:0] d);
+  function automatic ecc_result_t ecc_decode(input logic [ECC_W-1:0] d,
+                                             input logic [ECC_BITS-1:0] p,
+                                             input logic inj_single,
+                                             input logic inj_double);
+  // Zero-padding adapters: atc_encode/atc_decode, pri_encode/pri_decode,
+  // beat_encode/beat_decode.
+endpackage
 ```
 
-- Check-bit count `ECC_BITS` = `$clog2(W) + 2`: `$clog2(W)+1` Hamming bits plus one overall
-  parity bit. That always satisfies `2^(ECC_BITS-1) >= W + ECC_BITS` (one spare position for
-  `W >= 4`), so the module derives positions internally and callers never hard-code widths.
+- `ECC_BITS` = `$clog2(ECC_W) + 2`: `$clog2(ECC_W)+1` Hamming bits plus one overall
+  parity bit, derived from `ECC_W` so the codec never hard-codes a structure width.
 - Storage becomes `{parity, data}` in the existing arrays. Encode on write, decode on read.
 - Injection muxes inside the decoder flip bit 0 (`inj_single`) or bits 0 and 1 (`inj_double`)
-  of the assembled codeword; the encode path is untouched, so an armed injection corrupts
-  exactly one stored word.
+  of the assembled codeword after storage; the encode path is untouched, so an armed injection
+  corrupts exactly one stored word, and a single-bit error yields the scrubbed data plus fresh
+  `parity` for the write-back scrub.
 - Error/status events are aggregated per block and reported to the CSR block; correction
   counts are free-running 16-bit counters summed in `ECC_STATUS[31:16]`.
 
@@ -231,7 +238,7 @@ already advertises `AXIS_EN`, `P2P_EN`, `ECC_EN`; no change.
 | Module | Change |
 |---|---|
 | `rtl/dma_pkg.sv` | `ERR_ST_FRAME = 4'hC`; no bundle changes |
-| `rtl/blocks/ecc_secded.sv` | new block per §5.2 |
+| `rtl/blocks/ecc_secded_pkg.sv` | new codec package per §5.2 |
 | `rtl/blocks/dma_channel.sv` | `st_o`/`st_i` datapath per §3; per-channel `fault_req_o`/`fault_code_o`; AXI-MM ports idle in ST mode |
 | `rtl/blocks/chan_arbiter.sv` | `ch_block` input, blocked-aware `pick_wrr_grant`, lock release |
 | `rtl/blocks/ats_pri_subsys.sv` | P2P window compare/bypass/NS; ECC on ATC + PRI contexts; ECC abort codes |
@@ -273,6 +280,6 @@ injection driver. MM transfers keep using `axi_ram.sv`; ST tests drive/observe
 - A stream sink that never asserts `st_o_ready` stalls indefinitely (no ST timeout is
   defined); the channel can be terminated by `CH_EN=0`, which resets its FSM.
 - ECC check-bit counts are structural (`$clog2(W)+1`), not databook-locked; if the target
-  SRAM compiler mandates a fixed code, adjust `ecc_secded` only.
+  SRAM compiler mandates a fixed code, adjust `ecc_secded_pkg` only.
 - P2P window decoding is address-only; switch/root-complex routing, ACS and ATS-for-P2P
   policy are host-platform concerns and stay out of the engine.

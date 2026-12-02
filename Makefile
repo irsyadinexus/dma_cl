@@ -2,7 +2,8 @@
 # RTL is fully synthesizable; Verilator is the reference lint/sim tool.
 
 PKG     := rtl/dma_pkg.sv
-BLOCKS  := rtl/blocks/dma_channel.sv \
+BLOCKS  := rtl/blocks/ecc_secded_pkg.sv \
+           rtl/blocks/dma_channel.sv \
            rtl/blocks/chan_arbiter.sv \
            rtl/blocks/ats_pri_subsys.sv \
            rtl/blocks/csr_block.sv
@@ -22,7 +23,14 @@ RTL     := $(PKG) $(BLOCKS) $(TOP)
 # on these for anything but its not-yet-consumed storage regs.
 SKEL_WAIVE := -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM
 
-.PHONY: lint lint-if lint-strict sim-csr sim-m2 sim-m3 sim-m4 sim-m5 synth-csr clean
+.PHONY: lint lint-if lint-strict sim-csr sim-m2 sim-m3 sim-m4 sim-m5 sim-m6 synth-csr clean
+
+# Milestone M6 directed simulation (stream, P2P, ECC)
+sim-m6:
+	verilator --binary -sv --timing $(SKEL_WAIVE) \
+	  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
+	  $(RTL) sim/axi_ram.sv sim/tb_m6.sv --top-module tb_m6 -o tb_m6
+	@./obj_dir/tb_m6
 
 # Milestone M5 directed simulation (PRI suspend/resume & isolation)
 sim-m5:

@@ -28,6 +28,11 @@ module ats_pri_subsys #(
   input  logic                   ats_en,
   input  logic                   pri_en,
   input  logic [31:0]            pri_ctrl,
+  // P2P window & ECC controls (M6)
+  input  logic [31:0]            p2p_ctrl,
+  input  logic [63:0]            p2p_base,
+  input  logic [63:0]            p2p_limit,
+  input  logic [31:0]            ecc_ctrl,
   // CSR ATC invalidation & status interface
   input  logic [31:0]            atc_inval_reg,
   input  logic                   atc_inval_pulse,
@@ -36,9 +41,13 @@ module ats_pri_subsys #(
   output logic [NUM_CH-1:0]      fault_abort_o,
   output dma_pkg::err_code_e     fault_err_o [NUM_CH],
   output logic [NUM_CH-1:0]      ch_suspend_o,
-  output logic [31:0]            pri_status_o
+  output logic [31:0]            pri_status_o,
+  output logic [31:0]            p2p_stat,
+  output logic                   ecc_corr_o,
+  output logic                   ecc_inj_fired_o
 );
   import dma_pkg::*;
+  import ecc_secded_pkg::*;
 
   // ==========================================================================
   // Translation Agent FSM State & Skid Buffer
@@ -59,6 +68,7 @@ module ats_pri_subsys #(
   err_code_e     fault_code;
   logic          drain_fault;
   logic          in_write_burst;
+  logic          skid_p2p_hit;
 
   // ==========================================================================
   // PRI Fault Engine (M5)
@@ -82,6 +92,28 @@ module ats_pri_subsys #(
   err_code_e  pri_abort_code;
   logic [15:0] prg_cnt_r;
   logic [7:0]  last_rsp_code_r;
+
+  // ECC (M6)
+  logic [ECC_BITS-1:0] atc_parity [ATC_ENTRIES];
+  logic [ECC_BITS-1:0] pri_parity [PRI_CONTEXTS];
+  logic [15:0]         p2p_hit_cnt;
+  logic                ecc_corr_r;
+  logic                ecc_inj_fired_r;
+
+  assign ecc_corr_o      = ecc_corr_r;
+  assign ecc_inj_fired_o = ecc_inj_fired_r;
+  assign p2p_stat        = {15'b0, p2p_ctrl[0], p2p_hit_cnt};
+
+  wire ecc_chk_en = ecc_ctrl[0];
+  wire inj_atc_s  = ecc_chk_en && ecc_ctrl[1] && !ecc_ctrl[2] && (ecc_ctrl[4:3] == 2'd0);
+  wire inj_atc_d  = ecc_chk_en && ecc_ctrl[1] &&  ecc_ctrl[2] && (ecc_ctrl[4:3] == 2'd0);
+  wire inj_pri_s  = ecc_chk_en && ecc_ctrl[1] && !ecc_ctrl[2] && (ecc_ctrl[4:3] == 2'd1);
+  wire inj_pri_d  = ecc_chk_en && ecc_ctrl[1] &&  ecc_ctrl[2] && (ecc_ctrl[4:3] == 2'd1);
+
+  // P2P peer window (address-only classification, spec §4)
+  wire p2p_hit    = p2p_ctrl[0] && (up_req.req.addr >= p2p_base) && (up_req.req.addr < p2p_limit);
+  wire p2p_bypass = p2p_hit && p2p_ctrl[1];
+  wire p2p_ns     = p2p_hit ? p2p_ctrl[2] : up_req.req.no_snoop;
 
   // ==========================================================================
   // ATC Storage and Counters (64 entries, fully associative)
@@ -115,6 +147,12 @@ module ats_pri_subsys #(
   logic        pri_any_valid;
   logic [$clog2(PRI_CONTEXTS)-1:0] pri_first_idx;
   logic [7:0]  ctx_count;
+
+  // ECC-corrected views of the live PRI context / matched ATC entry
+  pri_ctx_t  pri_rd;
+  logic      pri_err_s, pri_err_d;
+  atc_entry_t match_fixed;
+  logic      atc_err_s, atc_err_d;
 
   always_comb begin
     pri_free_slot = '0;
@@ -153,11 +191,13 @@ module ats_pri_subsys #(
   logic [ATC_ENTRIES-1:0] hit_mask;
   atc_entry_t match_entry;
   logic atc_hit;
+  logic [$clog2(ATC_ENTRIES)-1:0] match_idx;
 
   always_comb begin
     atc_hit = 1'b0;
     match_entry = '0;
     hit_mask = '0;
+    match_idx = '0;
     for (int i = 0; i < ATC_ENTRIES; i++) begin
       hit_mask[i] = atc_mem[i].valid &&
                     (atc_mem[i].vpn == req_vpn) &&
@@ -166,11 +206,34 @@ module ats_pri_subsys #(
       if (hit_mask[i]) begin
         atc_hit = 1'b1;
         match_entry = atc_mem[i];
+        match_idx = 6'(i);
       end
     end
   end
 
-  wire perm_ok = up_req.req.is_read ? match_entry.r_perm : match_entry.w_perm;
+  // Decode the matched ATC entry only (one decoder per lookup, not 64).
+  always_comb begin
+    match_fixed = match_entry;
+    atc_err_s = 1'b0;
+    atc_err_d = 1'b0;
+    if (atc_hit && ecc_chk_en) begin
+      match_fixed = atc_decode(match_entry, atc_parity[match_idx],
+                               inj_atc_s, inj_atc_d, atc_err_s, atc_err_d);
+    end
+  end
+
+  wire perm_ok = up_req.req.is_read ? match_fixed.r_perm : match_fixed.w_perm;
+
+  // ECC-corrected view of the PRI context the engine is working on.
+  always_comb begin
+    pri_rd    = pri_ctx[pri_busy_idx];
+    pri_err_s = 1'b0;
+    pri_err_d = 1'b0;
+    if ((p_state != P_IDLE) && ecc_chk_en) begin
+      pri_rd = pri_decode(pri_ctx[pri_busy_idx], pri_parity[pri_busy_idx],
+                          inj_pri_s, inj_pri_d, pri_err_s, pri_err_d);
+    end
+  end
 
   // Per-channel isolation: a channel owning a live fault context is gated.
   wire ch_blocked = ch_suspend_o[3'(up_req.req.tag[9:7])];
@@ -200,7 +263,10 @@ module ats_pri_subsys #(
   // Invalidation memory clear + ATC fill (agent or PRI retry)
   always_ff @(posedge core_clk or negedge core_rst_n) begin
     if (!core_rst_n) begin
-      for (int i = 0; i < ATC_ENTRIES; i++) atc_mem[i] <= '0;
+      for (int i = 0; i < ATC_ENTRIES; i++) begin
+        atc_mem[i]    <= '0;
+        atc_parity[i] <= '0;
+      end
       replace_ptr <= '0;
     end else if (do_inval) begin
       for (int i = 0; i < ATC_ENTRIES; i++) begin
@@ -219,7 +285,8 @@ module ats_pri_subsys #(
     end else if (state == T_WAIT && ats_dn.ats_rsp_valid && (ats_dn.ats_rsp_id == agent_ats_id)) begin
       if (!ats_dn.ats_rsp.fail && !ats_dn.ats_rsp.non_present &&
           (skid_req.req.is_read ? ats_dn.ats_rsp.r : ats_dn.ats_rsp.w)) begin
-        atc_mem[alloc_slot] <= '{
+        automatic atc_entry_t ne;
+        ne = '{
           valid:    1'b1,
           pasid_en: skid_req.req.pasid_en,
           pasid:    skid_req.req.pasid,
@@ -229,23 +296,32 @@ module ats_pri_subsys #(
           w_perm:   ats_dn.ats_rsp.w,
           priv:     ats_dn.ats_rsp.priv
         };
+        atc_mem[alloc_slot]    <= ne;
+        atc_parity[alloc_slot] <= atc_encode(ne);
         if (!has_invalid) replace_ptr <= replace_ptr + 1'b1;
       end
     end else if (p_state == P_XWAIT && ats_dn.ats_rsp_valid && (ats_dn.ats_rsp_id == pri_ats_id)) begin
       if (!ats_dn.ats_rsp.fail && !ats_dn.ats_rsp.non_present &&
-          (pri_ctx[pri_busy_idx].req.req.is_read ? ats_dn.ats_rsp.r : ats_dn.ats_rsp.w)) begin
-        atc_mem[alloc_slot] <= '{
+          (pri_rd.req.req.is_read ? ats_dn.ats_rsp.r : ats_dn.ats_rsp.w)) begin
+        automatic atc_entry_t ne;
+        ne = '{
           valid:    1'b1,
-          pasid_en: pri_ctx[pri_busy_idx].req.req.pasid_en,
-          pasid:    pri_ctx[pri_busy_idx].req.req.pasid,
-          vpn:      pri_ctx[pri_busy_idx].req.req.addr[63:12],
+          pasid_en: pri_rd.req.req.pasid_en,
+          pasid:    pri_rd.req.req.pasid,
+          vpn:      pri_rd.req.req.addr[63:12],
           ppn:      ats_dn.ats_rsp.trans_addr[63:12],
           r_perm:   ats_dn.ats_rsp.r,
           w_perm:   ats_dn.ats_rsp.w,
           priv:     ats_dn.ats_rsp.priv
         };
+        atc_mem[alloc_slot]    <= ne;
+        atc_parity[alloc_slot] <= atc_encode(ne);
         if (!has_invalid) replace_ptr <= replace_ptr + 1'b1;
       end
+    end else if (state == T_IDLE && up_req.valid && atc_hit && atc_err_s) begin
+      // Single-bit error on the matched entry: scrub it in place.
+      atc_mem[match_idx]    <= match_fixed;
+      atc_parity[match_idx] <= atc_encode(match_fixed);
     end
   end
 
@@ -273,9 +349,22 @@ module ats_pri_subsys #(
       pri_abort_code <= ERR_NONE;
       prg_cnt_r      <= '0;
       last_rsp_code_r <= '0;
-      for (int i = 0; i < PRI_CONTEXTS; i++) pri_ctx[i] <= '0;
+      skid_p2p_hit    <= 1'b0;
+      p2p_hit_cnt     <= '0;
+      ecc_corr_r      <= 1'b0;
+      ecc_inj_fired_r <= 1'b0;
+      for (int i = 0; i < PRI_CONTEXTS; i++) begin
+        pri_ctx[i]    <= '0;
+        pri_parity[i] <= '0;
+      end
     end else begin
-      pri_abort <= 1'b0;
+      pri_abort       <= 1'b0;
+      ecc_corr_r      <= 1'b0;
+      ecc_inj_fired_r <= ((state == T_IDLE) && up_req.valid && !ch_blocked && atc_hit &&
+                          (inj_atc_s || inj_atc_d)) ||
+                         ((p_state != P_IDLE) && (inj_pri_s || inj_pri_d));
+
+      if (up_req.valid && up_req_ready && p2p_hit) p2p_hit_cnt <= p2p_hit_cnt + 16'd1;
 
       case (state)
         T_IDLE: begin
@@ -286,8 +375,18 @@ module ats_pri_subsys #(
           end else if (up_req.valid && ch_blocked) begin
             // Suspended channel: never accept its requests while parked.
             state <= T_IDLE;
+          end else if (up_req.valid && p2p_bypass) begin
+            // Peer traffic bypasses ATS entirely.
+            state <= T_IDLE;
           end else if (up_req.valid) begin
-            if (atc_hit && perm_ok) begin
+            if (atc_hit && atc_err_s) ecc_corr_r <= 1'b1;
+            if (atc_hit && atc_err_d) begin
+              // Uncorrectable ATC entry: abort the requester, never translate.
+              fault_ch    <= up_req.req.tag[9:7];
+              fault_code  <= ERR_ECC_UNCORR;
+              drain_fault <= !up_req.req.is_read && !up_req.wlast;
+              state       <= T_FAULT;
+            end else if (atc_hit && perm_ok) begin
               // Hit: translate in-flight
               if (dn_req_ready) begin
                 if (!in_write_burst) hit_cnt_r <= hit_cnt_r + 1'b1;
@@ -304,6 +403,7 @@ module ats_pri_subsys #(
               // ATC miss: capture into skid buffer, issue ATS request
               miss_cnt_r   <= miss_cnt_r + 1'b1;
               skid_req     <= up_req;
+              skid_p2p_hit <= p2p_hit;
               agent_ats_id <= ats_id_ctr;
               ats_id_ctr   <= ats_id_ctr + 8'd1;
               state        <= T_REQ;
@@ -328,13 +428,16 @@ module ats_pri_subsys #(
             end else if (ats_dn.ats_rsp.non_present) begin
               if (pri_en && pri_slot_found) begin
                 // Park the untranslated request and hand it to the PRI engine.
-                pri_ctx[pri_free_slot] <= '{
+                automatic pri_ctx_t npc;
+                npc = '{
                   valid:       1'b1,
                   ch:          skid_req.req.tag[9:7],
                   prg_idx:     9'(pri_free_slot),
                   timeout_cnt: '0,
                   req:         skid_req
                 };
+                pri_ctx[pri_free_slot]    <= npc;
+                pri_parity[pri_free_slot] <= pri_encode(npc);
                 state          <= T_IDLE;
                 in_write_burst <= 1'b0;
               end else begin
@@ -382,7 +485,19 @@ module ats_pri_subsys #(
         end
 
         P_PAGE_REQ: begin
-          if (ats_dn.pri_req_ready) begin
+          if (pri_err_d) begin
+            // Uncorrectable fault context: abort its owner and free the slot.
+            pri_abort      <= 1'b1;
+            pri_abort_ch   <= pri_ctx[pri_busy_idx].ch;
+            pri_abort_code <= ERR_ECC_UNCORR;
+            pri_ctx[pri_busy_idx].valid <= 1'b0;
+            p_state        <= P_IDLE;
+          end else if (ats_dn.pri_req_ready) begin
+            if (pri_err_s) begin
+              ecc_corr_r <= 1'b1;
+              pri_ctx[pri_busy_idx]    <= pri_rd;
+              pri_parity[pri_busy_idx] <= pri_encode(pri_rd);
+            end
             prg_cnt_r <= prg_cnt_r + 16'd1;
             p_state   <= P_WAIT_PRG;
           end
@@ -408,7 +523,11 @@ module ats_pri_subsys #(
             pri_ctx[pri_busy_idx].valid <= 1'b0;
             p_state        <= P_IDLE;
           end else if (pri_ctrl[1]) begin
-            pri_ctx[pri_busy_idx].timeout_cnt <= pri_ctx[pri_busy_idx].timeout_cnt + 16'd1;
+            automatic pri_ctx_t ntc;
+            ntc = pri_ctx[pri_busy_idx];
+            ntc.timeout_cnt = ntc.timeout_cnt + 16'd1;
+            pri_ctx[pri_busy_idx]    <= ntc;
+            pri_parity[pri_busy_idx] <= pri_encode(ntc);
           end
         end
 
@@ -421,7 +540,13 @@ module ats_pri_subsys #(
         end
 
         P_XWAIT: begin
-          if (ats_dn.ats_rsp_valid && (ats_dn.ats_rsp_id == pri_ats_id)) begin
+          if (pri_err_d) begin
+            pri_abort      <= 1'b1;
+            pri_abort_ch   <= pri_ctx[pri_busy_idx].ch;
+            pri_abort_code <= ERR_ECC_UNCORR;
+            pri_ctx[pri_busy_idx].valid <= 1'b0;
+            p_state        <= P_IDLE;
+          end else if (ats_dn.ats_rsp_valid && (ats_dn.ats_rsp_id == pri_ats_id)) begin
             if (ats_dn.ats_rsp.fail || ats_dn.ats_rsp.non_present) begin
               pri_abort      <= 1'b1;
               pri_abort_ch   <= pri_ctx[pri_busy_idx].ch;
@@ -436,17 +561,28 @@ module ats_pri_subsys #(
               pri_ctx[pri_busy_idx].valid <= 1'b0;
               p_state        <= P_IDLE;
             end else begin
-              pri_ctx[pri_busy_idx].req.req.addr <=
-                {ats_dn.ats_rsp.trans_addr[63:12], pri_ctx[pri_busy_idx].req.req.addr[11:0]};
-              pri_ctx[pri_busy_idx].req.req.at   <= AT_TRANSLATED;
+              automatic pri_ctx_t ntx;
+              ntx = pri_rd;
+              ntx.req.req.addr = {ats_dn.ats_rsp.trans_addr[63:12], pri_rd.req.req.addr[11:0]};
+              ntx.req.req.at   = AT_TRANSLATED;
+              pri_ctx[pri_busy_idx]    <= ntx;
+              pri_parity[pri_busy_idx] <= pri_encode(ntx);
               p_state <= P_RESUME;
             end
           end
         end
 
         P_RESUME: begin
-          if (pri_resume_drive && dn_req_ready) begin
+          if (pri_err_d) begin
+            pri_abort      <= 1'b1;
+            pri_abort_ch   <= pri_ctx[pri_busy_idx].ch;
+            pri_abort_code <= ERR_ECC_UNCORR;
+            pri_ctx[pri_busy_idx].valid  <= 1'b0;
+            pri_parity[pri_busy_idx]     <= '0;
+            p_state        <= P_IDLE;
+          end else if (pri_resume_drive && dn_req_ready) begin
             pri_ctx[pri_busy_idx].valid <= 1'b0;
+            pri_parity[pri_busy_idx]    <= '0;
             p_state <= P_IDLE;
           end
         end
@@ -465,8 +601,11 @@ module ats_pri_subsys #(
 
     if (pri_resume_drive) begin
       // Emit the parked request; the faulted channel stays blocked this cycle.
-      dn_req       = pri_ctx[pri_busy_idx].req;
-      up_req_ready = 1'b0;
+      dn_req           = pri_rd.req;
+      dn_req.req.no_snoop    = (p2p_ctrl[0] &&
+                          (pri_rd.req.req.addr >= p2p_base) &&
+                          (pri_rd.req.req.addr < p2p_limit)) ? p2p_ctrl[2] : pri_rd.req.req.no_snoop;
+      up_req_ready     = 1'b0;
     end else if (!ats_en) begin
       // Transparent passthrough when ATS is disabled
       dn_req       = up_req;
@@ -474,10 +613,18 @@ module ats_pri_subsys #(
     end else begin
       case (state)
         T_IDLE: begin
-          if (up_req.valid && !ch_blocked && atc_hit && perm_ok) begin
+          if (up_req.valid && !ch_blocked && p2p_bypass) begin
+            dn_req           = up_req;
+            dn_req.req.at    = AT_UNTRANSLATED;
+            dn_req.req.no_snoop    = p2p_ctrl[2];
+            up_req_ready     = dn_req_ready;
+          end else if (up_req.valid && !ch_blocked && atc_hit && atc_err_d) begin
+            up_req_ready     = 1'b1; // sink the aborted beat into T_FAULT
+          end else if (up_req.valid && !ch_blocked && atc_hit && perm_ok) begin
             dn_req              = up_req;
-            dn_req.req.addr     = {match_entry.ppn, up_req.req.addr[11:0]};
+            dn_req.req.addr     = {match_fixed.ppn, up_req.req.addr[11:0]};
             dn_req.req.at       = AT_TRANSLATED;
+            dn_req.req.no_snoop       = p2p_ns;
             up_req_ready        = dn_req_ready;
           end else if (up_req.valid && !ch_blocked) begin
             up_req_ready        = 1'b1; // sink faulted/miss beat into FSM
@@ -492,6 +639,7 @@ module ats_pri_subsys #(
 
         T_EMIT: begin
           dn_req       = skid_req;
+          dn_req.req.no_snoop = skid_p2p_hit ? p2p_ctrl[2] : skid_req.req.no_snoop;
           up_req_ready = 1'b0;
         end
 
@@ -521,21 +669,21 @@ module ats_pri_subsys #(
       ats_up.ats_req_id       = agent_ats_id;
     end else if (pri_retry_sel) begin
       ats_up.ats_req_valid    = 1'b1;
-      ats_up.ats_req_addr     = {pri_ctx[pri_busy_idx].req.req.addr[63:12], 12'b0};
-      ats_up.ats_req_pasid    = pri_ctx[pri_busy_idx].req.req.pasid;
-      ats_up.ats_req_pasid_en = pri_ctx[pri_busy_idx].req.req.pasid_en;
-      ats_up.ats_req_is_write = !pri_ctx[pri_busy_idx].req.req.is_read;
+      ats_up.ats_req_addr     = {pri_rd.req.req.addr[63:12], 12'b0};
+      ats_up.ats_req_pasid    = pri_rd.req.req.pasid;
+      ats_up.ats_req_pasid_en = pri_rd.req.req.pasid_en;
+      ats_up.ats_req_is_write = !pri_rd.req.req.is_read;
       ats_up.ats_req_id       = ats_id_ctr;
     end
 
     if (p_state == P_PAGE_REQ) begin
       ats_up.pri_req_valid    = 1'b1;
-      ats_up.pri_req_addr     = {pri_ctx[pri_busy_idx].req.req.addr[63:12], 12'b0};
-      ats_up.pri_req_pasid    = pri_ctx[pri_busy_idx].req.req.pasid;
-      ats_up.pri_req_pasid_en = pri_ctx[pri_busy_idx].req.req.pasid_en;
-      ats_up.pri_req_rd       = pri_ctx[pri_busy_idx].req.req.is_read;
-      ats_up.pri_req_wr       = !pri_ctx[pri_busy_idx].req.req.is_read;
-      ats_up.pri_req_prg_idx  = pri_ctx[pri_busy_idx].prg_idx;
+      ats_up.pri_req_addr     = {pri_rd.req.req.addr[63:12], 12'b0};
+      ats_up.pri_req_pasid    = pri_rd.req.req.pasid;
+      ats_up.pri_req_pasid_en = pri_rd.req.req.pasid_en;
+      ats_up.pri_req_rd       = pri_rd.req.req.is_read;
+      ats_up.pri_req_wr       = !pri_rd.req.req.is_read;
+      ats_up.pri_req_prg_idx  = pri_rd.prg_idx;
     end
   end
 
