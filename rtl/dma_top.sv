@@ -105,6 +105,8 @@ module dma_top (
         ch_stat[i].err       = (ch_err_sticky[i] != ERR_NONE) ? ch_err_sticky[i] : fault_err[i];
         ch_stat[i].abort_irq = (abort_pulse_cnt[i] != 0);
         ch_stat[i].done_irq  = 1'b0;
+      end else if (ch_suspend[i]) begin
+        ch_stat[i].state = ST_SUSPEND;
       end
     end
   end
@@ -165,6 +167,11 @@ module dma_top (
   logic                 atc_inval_pulse;
   dma_pkg::atc_status_t atc_stat;
 
+  // ---- PRI fault engine controls/status (M5) ----
+  logic [31:0]          pri_ctrl;
+  logic [31:0]          pri_status;
+  logic [NUM_CH-1:0]    ch_suspend;
+
   // ---- ATS/PASID/PRI Subsystem (Milestone M4) ----
   ats_pri_subsys #(.NUM_CH(NUM_CH)) u_ats (
     .core_clk        (core_clk),
@@ -180,12 +187,15 @@ module dma_top (
     .ats_up          (ats_up),
     .ats_dn          (ats_dn),
     .ats_en          (ats_ctrl[0]),
-    .pri_en          (1'b0),
+    .pri_en          (pri_ctrl[0]),
+    .pri_ctrl        (pri_ctrl),
     .atc_inval_reg   (atc_inval),
     .atc_inval_pulse (atc_inval_pulse),
     .atc_stat        (atc_stat),
     .fault_abort_o   (fault_abort),
-    .fault_err_o     (fault_err)
+    .fault_err_o     (fault_err),
+    .ch_suspend_o    (ch_suspend),
+    .pri_status_o    (pri_status)
   );
 
   // ---- CSR Register Block (Connected Directly to Top APB) ----
@@ -211,7 +221,9 @@ module dma_top (
     .ats_ctrl_o        (ats_ctrl),
     .atc_inval_o       (atc_inval),
     .atc_inval_pulse_o (atc_inval_pulse),
-    .atc_stat_i        (atc_stat)
+    .atc_stat_i        (atc_stat),
+    .pri_ctrl_o        (pri_ctrl),
+    .pri_status_i      (pri_status)
   );
 
 endmodule

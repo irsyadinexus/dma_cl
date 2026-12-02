@@ -36,7 +36,10 @@ module csr_block #(
   output logic [31:0]       ats_ctrl_o,
   output logic [31:0]       atc_inval_o,
   output logic              atc_inval_pulse_o,
-  input  dma_pkg::atc_status_t atc_stat_i
+  input  dma_pkg::atc_status_t atc_stat_i,
+  // PRI engine controls & status (M5)
+  output logic [31:0]       pri_ctrl_o,
+  input  logic [31:0]       pri_status_i
 );
   import dma_pkg::*;
 
@@ -395,7 +398,7 @@ module csr_block #(
       else if (eoff == E_ATC_INVAL)  rdata = atc_inval_r;
       else if (eoff == E_ATC_STATUS) rdata = {atc_stat_i.miss_count, atc_stat_i.hit_count};
       else if (eoff == E_PRI_CTRL)   rdata = pri_ctrl_r;
-      else if (eoff == E_PRI_STATUS) rdata = 32'h0; // driven by PRI engine (TODO M5)
+      else if (eoff == E_PRI_STATUS) rdata = pri_status_i;
       else if (eoff == E_P2P_CTRL)   rdata = p2p_ctrl_r;
       else if (ext_stream)           rdata = stream_ctrl_r[ext_ch];
       else if (ext_pasid)            rdata = pasid_r[ext_ch];
@@ -415,6 +418,7 @@ module csr_block #(
   assign wr_engine_en      = wr_engine_en_r;
   assign soft_reset        = soft_reset_r;
   assign ats_ctrl_o        = ats_ctrl_r;
+  assign pri_ctrl_o        = pri_ctrl_r;
   assign atc_inval_o       = atc_inval_r;
   assign atc_inval_pulse_o = atc_inval_pulse_r;
 

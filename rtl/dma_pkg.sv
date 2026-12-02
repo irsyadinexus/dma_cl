@@ -189,6 +189,17 @@ package dma_pkg;
     logic [DATA_WIDTH-1:0] rdata;
   } pcie_cpl_bus_t;
 
+  // ---- PRI fault context (M5): one parked request awaiting host page-in ----
+  localparam logic [3:0] PRI_RSP_CODE_SUCCESS = 4'h0;
+
+  typedef struct packed {
+    logic          valid;
+    logic [2:0]    ch;        // owning channel: req.tag[9:7]
+    logic [8:0]    prg_idx;   // == context index
+    logic [15:0]   timeout_cnt;
+    pcie_req_bus_t req;       // parked untranslated request
+  } pri_ctx_t;
+
   // ---- ATS/PRI message bundles (subsystem <-> PAA) ----
   typedef struct packed {
     logic                ats_req_valid;

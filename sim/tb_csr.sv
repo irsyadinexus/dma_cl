@@ -27,6 +27,8 @@ module tb_csr;
   logic [31:0] atc_inval;
   logic        atc_inval_pulse;
   atc_status_t atc_stat;
+  logic [31:0] pri_ctrl;
+  logic [31:0] pri_status;
 
   csr_block #(.NUM_RD_CH(NRD), .NUM_WR_CH(NWR), .APB_AW(AW)) dut (
     .csr_clk(clk), .csr_rst_n(rst_n),
@@ -35,7 +37,8 @@ module tb_csr;
     .ch_ctrl(ch_ctrl), .ch_stat(ch_stat), .ch_msi(ch_msi), .ch_irq(ch_irq),
     .rd_engine_en(rd_en), .wr_engine_en(wr_en), .soft_reset(soft_reset),
     .ats_ctrl_o(ats_ctrl), .atc_inval_o(atc_inval),
-    .atc_inval_pulse_o(atc_inval_pulse), .atc_stat_i(atc_stat)
+    .atc_inval_pulse_o(atc_inval_pulse), .atc_stat_i(atc_stat),
+    .pri_ctrl_o(pri_ctrl), .pri_status_i(pri_status)
   );
 
   // sticky doorbell capture
@@ -44,6 +47,8 @@ module tb_csr;
 
   logic inval_seen [1];
   always @(posedge clk) if (atc_inval_pulse) inval_seen[0] <= 1'b1;
+
+  assign pri_status = 32'h0002_0103;
 
   int errors = 0;
 

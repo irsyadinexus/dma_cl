@@ -22,7 +22,14 @@ RTL     := $(PKG) $(BLOCKS) $(TOP)
 # on these for anything but its not-yet-consumed storage regs.
 SKEL_WAIVE := -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM
 
-.PHONY: lint lint-if lint-strict sim-csr sim-m2 sim-m3 sim-m4 synth-csr clean
+.PHONY: lint lint-if lint-strict sim-csr sim-m2 sim-m3 sim-m4 sim-m5 synth-csr clean
+
+# Milestone M5 directed simulation (PRI suspend/resume & isolation)
+sim-m5:
+	verilator --binary -sv --timing $(SKEL_WAIVE) \
+	  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
+	  $(RTL) sim/axi_ram.sv sim/tb_m5.sv --top-module tb_m5 -o tb_m5
+	@./obj_dir/tb_m5
 
 # Milestone M4 directed simulation (ATS, PASID, ATC)
 sim-m4:

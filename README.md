@@ -82,7 +82,7 @@ Maintains Linux `dmaengine` compatibility via an **eDMA/HDMA-compatible register
 │   ├── m1_paa_contract.md       # DWC PCIe Application Adapter signal mapping
 │   ├── m1_ats_pri_microspec.md  # ATS/PASID/PRI micro-architecture & FSMs
 │   └── superpowers/             # Design specs and implementation plans
-│       ├── specs/               # Milestone M3 and M4 design specifications
+│       ├── specs/               # Milestone M3, M4 and M5 design specifications
 │       └── plans/               # Task-by-task executable implementation plans
 ├── rtl/
 │   ├── dma_pkg.sv               # Parameters, enums, structs, and synthesizable bus types
@@ -106,7 +106,8 @@ Maintains Linux `dmaengine` compatibility via an **eDMA/HDMA-compatible register
     ├── tb_csr.sv                # Self-checking APB testbench for csr_block
     ├── tb_m2.sv                 # Milestone M2 end-to-end directed testbench (7 tests)
     ├── tb_m3.sv                 # Milestone M3 linked-list & multi-channel testbench (7 tests)
-    └── tb_m4.sv                 # Milestone M4 ATS, PASID datapath & ATC testbench (7 tests)
+    ├── tb_m4.sv                 # Milestone M4 ATS, PASID datapath & ATC testbench (7 tests)
+    └── tb_m5.sv                 # Milestone M5 PRI suspend/resume & isolation testbench (7 tests)
 ```
 
 ---
@@ -348,6 +349,69 @@ $ make sim-csr
 - sim/tb_csr.sv:169: Verilog $finish
 ```
 
+### 5. Milestone M5 PRI Suspend/Resume & Isolation (`make sim-m5`)
+
+```bash
+$ make sim-m5
+verilator --binary -sv --timing -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM \
+  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
+  rtl/dma_pkg.sv rtl/blocks/dma_channel.sv rtl/blocks/chan_arbiter.sv rtl/blocks/ats_pri_subsys.sv rtl/blocks/csr_block.sv rtl/dma_top.sv sim/axi_ram.sv sim/tb_m5.sv --top-module tb_m5 -o tb_m5
+=======================================================
+ [tb_m5] Starting Milestone M5 Verification Suite...
+=======================================================
+
+--- Test 1: PRI Disabled Fallback ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   Fallback error is ERR_ATS_FAIL = 00000008
+  [OK]   No page request issued = 00000000
+
+--- Test 2: PRI Fault & Resume ---
+  [OK]   ch0 CH_STATUS.state = 00000003
+  [OK]   One active fault context = 00000001
+  [OK]   ch0 IRQ = 00000001
+  [OK]   Resumed data byte 0 = 00000050
+  [OK]   Resumed data byte 63 = 0000008f
+  [OK]   Context freed after resume = 00000000
+
+--- Test 3: Channel Isolation ---
+  [OK]   ch1 IRQ = 00000001
+  [OK]   ch0 still suspended while ch1 completes = 00000003
+  [OK]   One active context = 00000001
+  [OK]   ch0 IRQ = 00000001
+  [OK]   ch0 resumed data byte 0 = 00000090
+  [OK]   ch1 data byte 0 = 000000e0
+  [OK]   ch1 data byte 63 = 0000001f
+
+--- Test 4: Concurrent Faults ---
+  [OK]   PRI_STATUS active contexts == 2 = 00000002
+  [OK]   ch0 IRQ = 00000001
+  [OK]   ch1 IRQ = 00000001
+  [OK]   ch0 concurrent-fault data byte 0 = 00000030
+  [OK]   ch1 concurrent-fault data byte 0 = 00000070
+  [OK]   All contexts freed = 00000000
+
+--- Test 5: PRG Failure ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   PRG failure error is ERR_PRI_FAIL = 00000009
+  [OK]   Abort IRQ asserted = 00000001
+  [OK]   Done IRQ not asserted = 00000000
+
+--- Test 6: PRG Timeout ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   PRG timeout error is ERR_PRI_TIMEOUT = 0000000a
+  [OK]   Timed-out context freed = 00000000
+
+--- Test 7: Status Counters ---
+  [OK]   PRI_STATUS total page requests = 00000006
+  [OK]   PRI_STATUS last PRG code = 00000001
+  [OK]   PRI_STATUS no active contexts = 00000000
+
+=======================================================
+ [tb_m5] ALL TESTS PASSED (0 errors)
+=======================================================
+- sim/tb_m5.sv:693: Verilog $finish
+```
+
 ---
 
 ## Quickstart & Commands
@@ -377,8 +441,11 @@ make sim-m3
 # Run Milestone M4 ATS, PASID datapath & ATC simulation (7 tests)
 make sim-m4
 
+# Run Milestone M5 PRI suspend/resume & channel isolation simulation (7 tests)
+make sim-m5
+
 # Run full regression suite (all lint + all simulations)
-make clean && make lint && make lint-if && make sim-csr && make sim-m2 && make sim-m3 && make sim-m4
+make clean && make lint && make lint-if && make sim-csr && make sim-m2 && make sim-m3 && make sim-m4 && make sim-m5
 
 # Clean generated build and simulation directories
 make clean
@@ -393,7 +460,7 @@ make clean
 - [x] **M2**: RTL: IP-Agnostic DMA Core (native PCIe transaction bus) + 1 Read (H2C) + 1 Write (C2H) channel register mode (DATA_WIDTH=512) with 4KB segmentation & full-duplex verification
 - [x] **M3**: RTL: Linked-list descriptor engine + tag manager + reorder buffer + multi-channel arbiter (8 channels, WRR QoS, out-of-order completion reassembly)
 - [x] **M4**: RTL: ATS + PASID datapath + 64-entry ATC (device TLB) + invalidation engine + permission check fault isolation
-- [ ] **M5**: RTL: PRI page-fault suspend/resume FSM + per-channel fault isolation
+- [x] **M5**: RTL: PRI page-fault suspend/resume FSM + per-channel fault isolation
 - [ ] **M6**: RTL: AXI4-Stream extension + P2P + ECC/error handling
 - [ ] **M7**: RTL: 1024-bit straddle datapath & BDP/SVM latency tuning
 
@@ -408,7 +475,7 @@ make clean
 | **M2** | Done | [`docs/superpowers/specs/2026-10-22-milestone-m2-ip-agnostic-dma-design.md`](docs/superpowers/specs/2026-10-22-milestone-m2-ip-agnostic-dma-design.md) | [`docs/superpowers/plans/2026-10-22-milestone-m2-ip-agnostic-dma.md`](docs/superpowers/plans/2026-10-22-milestone-m2-ip-agnostic-dma.md) | Register-mode H2C/C2H data movers, dynamic hardware 4KB page segmentation splits, round-robin request arbiter with multi-beat burst locking, behavioral 512-bit AXI-RAM slave model (`sim/axi_ram.sv`), and 7-test directed suite. |
 | **M3** | Done | [`docs/superpowers/specs/2026-10-23-milestone-m3-linked-list-reorder-design.md`](docs/superpowers/specs/2026-10-23-milestone-m3-linked-list-reorder-design.md) | [`docs/superpowers/plans/2026-10-23-milestone-m3-linked-list-reorder.md`](docs/superpowers/plans/2026-10-23-milestone-m3-linked-list-reorder.md) | Autonomous hardware descriptor fetch FSM, chained lists (`LLP=1`), cyclic ring buffers (`TCB=1`), tag-managed Reorder Buffer (ROB) supporting RCB-split and out-of-order completions, scaling to 8 channels, Deficit-WRR request arbiter with QoS weights, tag slicing (`tag[9:7]`). |
 | **M4** | Done | [`docs/superpowers/specs/2026-10-23-milestone-m4-ats-pasid-atc-design.md`](docs/superpowers/specs/2026-10-23-milestone-m4-ats-pasid-atc-design.md) | [`docs/superpowers/plans/2026-10-23-milestone-m4-ats-pasid-atc.md`](docs/superpowers/plans/2026-10-23-milestone-m4-ats-pasid-atc.md) | Centralized 64-entry fully-associative ATC device TLB (1-cycle hit path), tag lookup on `{pasid_en, pasid, vpn}`, Translation Agent FSM with request skid buffer issuing ATS requests on miss, physical address replacement (`AT=10b`), single-cycle invalidation engine (CSR + Host IOMMU), permission check and fault abortion with `ERR_ATS_FAIL` (`4'h8`), CDC abort pulse stretcher. |
-| **M5** | Planned | *Pending design phase* | *Pending design phase* | Page Request Interface (PRI) page-fault suspend/resume FSM, fault queue, per-channel fault isolation without starving sibling channels. |
+| **M5** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md`](docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m5-pri-fault-isolation.md`](docs/superpowers/plans/2026-12-02-milestone-m5-pri-fault-isolation.md) | Fault-context table (64) with whole-channel suspend gating, PRG-index matching, PRI_CTRL timeout, ERR_PRI_FAIL/ERR_PRI_TIMEOUT, ST_SUSPEND reporting |
 | **M6** | Planned | *Pending design phase* | *Pending design phase* | AXI4-Stream extension datapath, Peer-to-Peer (P2P) transfers, ECC generation/checking and SECDED error reporting. |
 | **M7** | Planned | *Pending design phase* | *Pending design phase* | 1024-bit straddle datapath architecture, Bandwidth-Delay Product (BDP) buffer sizing, and SVM end-to-end latency tuning. |
 
