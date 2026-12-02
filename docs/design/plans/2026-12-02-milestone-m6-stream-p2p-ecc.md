@@ -1,6 +1,5 @@
 # Milestone M6 AXI4-Stream, P2P & ECC Implementation Plan
 
-> **For agentic workers:** use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Implement M6 — per-channel AXI4-Stream device mode, P2P peer-BAR window routing,
 SECDED protection of the ATC / PRI contexts / H2C reorder RAM — and fix the arbiter
@@ -15,7 +14,7 @@ double-bit errors abort the owning channel with `ERR_ECC_UNCORR`.
 
 **Tech Stack:** SystemVerilog (IEEE 1800-2012), Verilator 5.054, GNU Make.
 
-**Spec:** [`docs/superpowers/specs/2026-12-02-milestone-m6-stream-p2p-ecc-design.md`](../specs/2026-12-02-milestone-m6-stream-p2p-ecc-design.md)
+**Spec:** [`docs/design/specs/2026-12-02-milestone-m6-stream-p2p-ecc-design.md`](../specs/2026-12-02-milestone-m6-stream-p2p-ecc-design.md)
 
 ## Global Constraints
 

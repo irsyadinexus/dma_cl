@@ -1,14 +1,12 @@
 # Milestone M3 Scatter-Gather Linked-List & Out-of-Order Reorder Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Implement the Milestone M3 Scatter-Gather Linked-List Descriptor Engine (`hdma_elem_t`), Dynamic 10-bit Tag Allocator, Completion Reorder Buffer with RCB split support, Multi-Channel scaling (`NUM_RD_CH=4`, `NUM_WR_CH=4`), and Weighted Round-Robin (WRR) Arbiter, verified by a directed testbench (`make sim-m3`) with all 7 tests passing.
 
 **Architecture:** Each Read channel mover (`dma_channel.sv`) is autonomous with its own private 10-bit tag partition (`tag[9:8]` = channel ID, `tag[7:0]` = local tag) and private dual-port reorder RAM/scoreboard to eliminate inter-channel head-of-line blocking (spec NFR-1 & M5 PRI requirement). Descriptors are fetched via PCIe MRds and parsed locklessly using cycle-bit (`CB`/`TCB`) and link element (`LLP`) semantics. The central arbiter (`chan_arbiter.sv`) provides deficit Weighted Round-Robin (WRR) scheduling with atomic multi-beat burst protection.
 
 **Tech Stack:** SystemVerilog (IEEE 1800-2012), Verilator 5.032+ (lint and simulation), standard GNU Make, bash.
 
-**Spec:** [`docs/superpowers/specs/2026-10-23-milestone-m3-linked-list-reorder-design.md`](file:///home/user/RTL-VIBECODE/DMA/dma_cl/docs/superpowers/specs/2026-10-23-milestone-m3-linked-list-reorder-design.md)
+**Spec:** [`docs/design/specs/2026-10-23-milestone-m3-linked-list-reorder-design.md`](../specs/2026-10-23-milestone-m3-linked-list-reorder-design.md)
 
 ## Global Constraints
 

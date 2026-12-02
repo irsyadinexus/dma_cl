@@ -5,7 +5,7 @@
 M0–M7 are complete (HEAD `38a7af4`). M7 widened the link side to 1024 bits but left the device
 slice at 64 B per AXI/stream beat, so end-to-end measured 13 GB/s while the link window reached
 64 GB/s. The M8 design is in
-`docs/superpowers/specs/2026-12-02-milestone-m8-wide-device-datapath-design.md`.
+`docs/design/specs/2026-12-02-milestone-m8-wide-device-datapath-design.md`.
 
 **Goal:** at 1024 bits, drain two reorder slots per commit/stream beat and move 128 B per AXI
 beat in both directions, so an 8 KB ATC-hit H2C transfer sustains **≥ 90% of 31.5 GB/s

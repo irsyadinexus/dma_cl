@@ -3,7 +3,7 @@
 ## Context
 
 README marks M5–M7 planned with "Pending design phase"; only M2–M4 have specs/plans under
-`docs/superpowers/`. The user asked to create the M5 design spec and implementation plan
+`docs/design/`. The user asked to create the M5 design spec and implementation plan
 (following the repo's M4 document convention) — not to implement the RTL yet.
 
 M5 scope (README + `docs/dma_architecture_spec.md` §8, §15): PRI (Page Request Interface)
@@ -50,8 +50,8 @@ All facts below were verified in this session against the current HEAD (`f8feb20
   ATC_STATUS `0x9308`, ext PASID `0x9110/0x9118/0x9210`, channel blocks
   `rd_ch(n) = 0x1000+n*0x200`, `wr_ch(n) = 0x5000+n*0x200`, `CH_STATUS` = base+`0x40`,
   `INT_STATUS` = base+`0x58`.
-- Repo doc convention: `docs/superpowers/specs/<date>-milestone-<m>-<slug>-design.md` +
-  `docs/superpowers/plans/<date>-milestone-<m>-<slug>.md`; M4 plan header references the
+- Repo doc convention: `docs/design/specs/<date>-milestone-<m>-<slug>-design.md` +
+  `docs/design/plans/<date>-milestone-<m>-<slug>.md`; M4 plan header references the
   spec via a relative markdown link; each plan task has checkbox steps; README has a
   milestone checklist + table with links + a "Verification Evidence" section per milestone.
 - Toolchain note: repo plan files say "Verilator 5.032+"; this machine has 5.054 whose
@@ -60,8 +60,8 @@ All facts below were verified in this session against the current HEAD (`f8feb20
 
 ## Deliverables
 
-1. `docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md`
-2. `docs/superpowers/plans/2026-12-02-milestone-m5-pri-fault-isolation.md`
+1. `docs/design/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md`
+2. `docs/design/plans/2026-12-02-milestone-m5-pri-fault-isolation.md`
 3. README updated (M5 checkbox, table links, `make sim-m5` evidence) — **only after the
    suite passes**, as the final task of the plan.
 
@@ -72,7 +72,7 @@ reproduced verbatim so the implementer makes zero design decisions.
 
 ## Task 1: Write the M5 design spec
 
-Create `docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md`
+Create `docs/design/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md`
 with exactly this content (keep relative links, no `file:///` prefixes):
 
 ```markdown
@@ -243,7 +243,7 @@ mapping (host page-in) then return `pri_rsp_code = 0`.
 
 ## Task 2: Write the M5 implementation plan
 
-Create `docs/superpowers/plans/2026-12-02-milestone-m5-pri-fault-isolation.md` with this
+Create `docs/design/plans/2026-12-02-milestone-m5-pri-fault-isolation.md` with this
 content (keep the checkbox style of the M4 plan):
 
 ```markdown
@@ -259,7 +259,7 @@ translation agent inside `ats_pri_subsys.sv`. `non_present` responses park the r
 assert per-channel suspend gating, issue a Page Request, and resume (retry ATS → ATC fill →
 emit parked request) or abort (`ERR_PRI_FAIL`/`ERR_PRI_TIMEOUT`) on failure/timeout.
 
-**Spec:** [`docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md`](../specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md)
+**Spec:** [`docs/design/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md`](docs/design/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md)
 
 ## Global Constraints
 - No changes to `dma_channel.sv`, `chan_arbiter.sv`, or the `ats_pri_up_t`/`ats_pri_dn_t` bundles.
@@ -504,8 +504,8 @@ after Tasks 3–6, then `make sim-m5` after Task 7.
 2. Update `README.md`:
    - `- [ ] **M5**` → `- [x] **M5**` (line 396).
    - Milestone table row M5: status `Done`, spec/plan links
-     `docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md` /
-     `docs/superpowers/plans/2026-12-02-milestone-m5-pri-fault-isolation.md`, decisions cell:
+     `docs/design/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md` /
+     `docs/design/plans/2026-12-02-milestone-m5-pri-fault-isolation.md`, decisions cell:
      "Fault-context table (64) with whole-channel suspend gating, PRG-index matching,
      PRI_CTRL timeout, ERR_PRI_FAIL/ERR_PRI_TIMEOUT, ST_SUSPEND reporting".
    - New "### 5. Milestone M5 PRI Simulation (`make sim-m5`)" evidence block in

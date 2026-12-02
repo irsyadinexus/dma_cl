@@ -4,7 +4,7 @@
 
 README lists M7 as the last planned milestone ("1024-bit straddle datapath, Bandwidth-Delay
 Product buffer sizing, and SVM end-to-end latency tuning"). M6 is complete and committed. The
-M7 design is in `docs/superpowers/specs/2026-12-02-milestone-m7-wide-straddle-bdp-svm-design.md`.
+M7 design is in `docs/design/specs/2026-12-02-milestone-m7-wide-straddle-bdp-svm-design.md`.
 
 **Goal:** implement the three M7 features end to end — a build-selectable 1024-bit PCIe
 app-interface datapath with two-slot straddled completion de-interleave, a

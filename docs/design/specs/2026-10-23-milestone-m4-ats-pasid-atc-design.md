@@ -12,7 +12,7 @@ This specification defines the micro-architecture for Milestone M4 of the IP-Agn
 
 ### Core Objectives for M4
 1. **Centralized Address Translation Cache (ATC / Device TLB):**
-   - 64-entry fully-associative cache located inside [`rtl/blocks/ats_pri_subsys.sv`](file:///home/user/RTL-VIBECODE/DMA/dma_cl/rtl/blocks/ats_pri_subsys.sv) on the unified requester path.
+   - 64-entry fully-associative cache located inside [`rtl/blocks/ats_pri_subsys.sv`](../../../rtl/blocks/ats_pri_subsys.sv) on the unified requester path.
    - Tags: `{pasid_en, pasid[19:0], vpn[63:12]}`.
    - Entry Data: `{ppn[63:12], r_perm, w_perm, priv, valid}`.
    - Page Granularity: Standard 4KB pages (preserves lower 12 bits `addr[11:0]`).

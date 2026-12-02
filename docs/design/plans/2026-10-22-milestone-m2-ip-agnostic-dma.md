@@ -1,14 +1,12 @@
 # Milestone M2 (IP-Agnostic DMA Core) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Implement Milestone M2 of the PCIe Gen4 HDMA-compatible DMA engine: a 100% vendor-agnostic core (`dma_top`) featuring 1 Read (H2C) and 1 Write (C2H) channel in register mode with 4KB page boundary segmentation on a 512-bit datapath, verified against an open PCIe BFM and AXI4-MM RAM model.
 
 **Architecture:** The core exposes a clean vendor-neutral PCIe transaction request bus (`pcie_req_bus_t`) and completion bus (`pcie_cpl_bus_t`) alongside a standard APB slave port for BAR0 CSR access. The channel movers implement direct streaming from PCIe completions to device AXI4-MM writes (H2C) and skid-buffered device AXI4-MM reads to PCIe writes (C2H).
 
 **Tech Stack:** SystemVerilog (IEEE 1800-2012), Verilator 5.020+, GNU Make, C++14.
 
-**Spec:** [`docs/superpowers/specs/2026-10-22-milestone-m2-ip-agnostic-dma-design.md`](file:///home/user/RTL-VIBECODE/DMA/dma_cl/docs/superpowers/specs/2026-10-22-milestone-m2-ip-agnostic-dma-design.md)
+**Spec:** [`docs/design/specs/2026-10-22-milestone-m2-ip-agnostic-dma-design.md`](../specs/2026-10-22-milestone-m2-ip-agnostic-dma-design.md)
 
 ---
 

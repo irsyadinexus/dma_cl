@@ -10,7 +10,7 @@ translation agent inside `ats_pri_subsys.sv`. `non_present` responses park the r
 assert per-channel suspend gating, issue a Page Request, and resume (retry ATS → ATC fill →
 emit parked request) or abort (`ERR_PRI_FAIL`/`ERR_PRI_TIMEOUT`) on failure/timeout.
 
-**Spec:** [`docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md`](../specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md)
+**Spec:** [`docs/design/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md`](../specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md)
 
 ## Global Constraints
 - No changes to `dma_channel.sv`, `chan_arbiter.sv`, or the `ats_pri_up_t`/`ats_pri_dn_t` bundles.

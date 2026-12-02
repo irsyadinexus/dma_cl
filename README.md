@@ -322,7 +322,7 @@ See `docs/m1_descriptor_abi.md` for the complete layout and driver mapping.
 │   ├── m1_descriptor_abi.md      # Descriptor memory format
 │   ├── m1_paa_contract.md        # PCIe application-adapter signal contract
 │   ├── m1_register_map.md        # BAR0 register map
-│   └── superpowers/
+│   └── design/
 │       ├── specs/                # Dated design specifications
 │       └── plans/                # Dated implementation plans
 ├── rtl/
@@ -470,7 +470,7 @@ Measured throughput in the 1024-bit build at the 500 MHz model (`tb_m8`):
 - `docs/m1_descriptor_abi.md` — descriptor format and driver mapping.
 - `docs/m1_paa_contract.md` — host PCIe application-adapter signal contract.
 - `docs/m1_ats_pri_microspec.md` — ATS, ATC and PRI state machines.
-- `docs/superpowers/specs/`, `docs/superpowers/plans/` — dated design specifications and
+- `docs/design/specs/`, `docs/design/plans/` — dated design specifications and
   implementation plans for individual features.
 
 ## License
