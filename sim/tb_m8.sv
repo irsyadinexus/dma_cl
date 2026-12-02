@@ -2,10 +2,10 @@
 // tb_m8.sv — Directed verification testbench for Milestone M8 (wide build).
 // Built with +define+DMA_DATA_WIDTH=1024. Validates:
 //   Test 1: wide RX straddled completion integrity (2 TLP slots per beat)
-//   Test 2: wide TX write beats (one TLP slot per beat)
+//   Test 2: wide TX write beats (128 B per MWr beat, 4 beats per 512 B)
 //   Test 3: BDP outstanding-read sizing (stall at depth 4, none at 256)
 //   Test 4: ATC hit-under-miss (sibling progresses during a held ATS response)
-//   Test 5: link-window throughput >= 90% of x16 line rate
+//   Test 5: link-window and doorbell->IRQ throughput >= 90% of x16 line rate
 //   Test 6: wide stream-out beats (128 B, full TKEEP, TLAST, TUSER)
 //   Test 7: end-to-end (doorbell -> IRQ) >= 90% of x16 line rate
 // ============================================================================
