@@ -22,6 +22,7 @@ package dma_pkg;
   localparam int unsigned SLOT_W         = 512; // width of one TLP payload slot
   localparam int unsigned CPL_SLOTS      = DATA_WIDTH / SLOT_W;   // 1 or 2 completion slots/beat
   localparam int unsigned BEAT_BYTES     = DATA_WIDTH / 8;        // 64 or 128 bytes/beat
+  localparam int unsigned BEAT_SHIFT     = $clog2(BEAT_BYTES);    // 6 or 7
   localparam int unsigned SLOTS_PER_REQ  = BEAT_BYTES / TLP_BYTES; // 1 or 2 slots per request beat
   localparam bit          STRADDLE_EN   = 1'b1; // multi-TLP/beat pack+de-straddle (line rate)
   localparam int unsigned NUM_RD_CH     = 4;    // HDMA "Read"  = H2C ; up to 16

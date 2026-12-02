@@ -82,7 +82,7 @@ Maintains Linux `dmaengine` compatibility via an **eDMA/HDMA-compatible register
 │   ├── m1_paa_contract.md       # DWC PCIe Application Adapter signal mapping
 │   ├── m1_ats_pri_microspec.md  # ATS/PASID/PRI micro-architecture & FSMs
 │   └── superpowers/             # Design specs and implementation plans
-│       ├── specs/               # Milestone M3–M7 design specifications
+│       ├── specs/               # Milestone M3–M8 design specifications
 │       └── plans/               # Task-by-task executable implementation plans
 ├── rtl/
 │   ├── dma_pkg.sv               # Parameters, enums, structs, and synthesizable bus types
@@ -103,14 +103,15 @@ Maintains Linux `dmaengine` compatibility via an **eDMA/HDMA-compatible register
 └── sim/
     ├── dma.f                    # Compile filelist
     ├── lint_top.sv              # Top module elaborating all SV interfaces
-    ├── axi_ram.sv               # Behavioral 512-bit AXI4-MM slave RAM model
+    ├── axi_ram.sv               # Behavioral parameterized AXI4-MM slave RAM model
     ├── tb_csr.sv                # Self-checking APB testbench for csr_block
     ├── tb_m2.sv                 # Milestone M2 end-to-end directed testbench (7 tests)
     ├── tb_m3.sv                 # Milestone M3 linked-list & multi-channel testbench (7 tests)
     ├── tb_m4.sv                 # Milestone M4 ATS, PASID datapath & ATC testbench (7 tests)
     ├── tb_m5.sv                 # Milestone M5 PRI suspend/resume & isolation testbench (7 tests)
     ├── tb_m6.sv                 # Milestone M6 stream, P2P & ECC testbench (9 tests)
-    └── tb_m7.sv                 # Milestone M7 wide straddle, BDP & SVM testbench (5 tests)
+    ├── tb_m7.sv                 # Milestone M7 wide straddle, BDP & SVM testbench (5 tests)
+    └── tb_m8.sv                 # Milestone M8 wide device-side datapath testbench (7 tests)
 ```
 
 ---
@@ -542,7 +543,7 @@ verilator --binary -sv --timing -DDMA_DATA_WIDTH=1024 -Wno-UNUSEDSIGNAL -Wno-UND
 --- Test 4: SVM Hit-Under-Miss ---
   [OK]   ch1 IRQ = 00000001
   [OK]   ch1 IRQ = 00000001
-  [INFO] HUM-on sibling completed in 143 core cycles
+  [INFO] HUM-on sibling completed in 138 core cycles
   [OK]   HUM sibling beat ATS hold = 00000001
   [OK]   miss channel not done = 00000000
   [OK]   HUM served count > 0 = 00000001
@@ -559,7 +560,7 @@ verilator --binary -sv --timing -DDMA_DATA_WIDTH=1024 -Wno-UNUSEDSIGNAL -Wno-UND
   [OK]   ch0 IRQ = 00000001
   [OK]   ch0 IRQ = 00000001
   [OK]   throughput data = 00000000
-  [INFO] end-to-end: 8192 bytes in 310 cycles = 13 GB/s (slots=128)
+  [INFO] end-to-end: 8192 bytes in 245 cycles = 16 GB/s (slots=128)
   [INFO] link window: 8192 bytes in 64 cycles = 64 GB/s
   [OK]   link sustained >= 90% x16 = 00000001
 
@@ -567,6 +568,74 @@ verilator --binary -sv --timing -DDMA_DATA_WIDTH=1024 -Wno-UNUSEDSIGNAL -Wno-UND
  [tb_m7] ALL TESTS PASSED (0 errors)
 =======================================================
 ```
+
+### 8. Milestone M8 Wide Device-Side Datapath (`make sim-m8`)
+
+1024-bit build; the device-side AXI-MM / stream datapath moves 128 B per beat while the
+PCIe link keeps 64 B TLP slots.
+
+```
+ [tb_m8] Starting Milestone M8 Verification Suite (DATA_WIDTH=1024)...
+
+--- Test 1: Wide RX Straddle Integrity ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   request beats (512B) = 00000004
+  [OK]   straddled TLP slots = 00000008
+  [OK]   wide RX 512B byte-exact = 00000000
+  [OK]   slot1 carried data = 00000001
+
+--- Test 2: Wide TX Write Beats ---
+  [OK]   ch4 IRQ = 00000001
+  [OK]   TX beats (512B / BEAT) = 00000004
+  [OK]   TX host bytes = 00000000
+
+--- Test 3: BDP Sizing ---
+  [OK]   BDP stall with depth=4 = 00000001
+  [OK]   BDP peak clamped at depth = 00000004
+  [OK]   BDP depth=4 data = 00000000
+  [OK]   BDP no stall at depth=256 = 00000000
+  [OK]   BDP depth=256 data = 00000000
+
+--- Test 4: SVM Hit-Under-Miss ---
+  [INFO] HUM-on sibling completed in 138 core cycles
+  [OK]   HUM sibling beat ATS hold = 00000001
+  [OK]   miss channel not done = 00000000
+  [OK]   HUM served count > 0 = 00000001
+  [OK]   HUM miss resumed data = 00000000
+  [INFO] no-HUM sibling completed in 208 core cycles
+  [OK]   no-HUM sibling waits for miss = 00000001
+  [OK]   SVM stall counted = 00000001
+  [OK]   no-HUM miss resumed data = 00000000
+
+--- Test 5: Sustained ATC-Hit Throughput ---
+  [OK]   throughput data = 00000000
+  [INFO] end-to-end: 8192 bytes in 142 cycles = 28 GB/s (slots=128)
+  [INFO] link window: 8192 bytes in 64 cycles = 64 GB/s
+  [OK]   link sustained >= 90% x16 = 00000001
+
+--- Test 6: Wide Stream-Out Beats ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   stream beats (512B / BEAT) = 00000004
+  [OK]   stream beat0 byte 0 = 000000a0
+  [OK]   stream beat0 byte 127 = 0000001f
+  [OK]   stream TLAST on last beat = 00000001
+  [OK]   stream full TKEEP = 00000001
+  [OK]   stream TUSER seed = 0000beef
+  [OK]   stream AXI-MM idle = 00000000
+
+--- Test 7: End-to-End Line Rate ---
+  [OK]   ch0 IRQ = 00000001
+  [OK]   end-to-end data = 00000000
+  [INFO] end-to-end: 8192 bytes in 142 cycles = 28 GB/s
+  [OK]   end-to-end >= 90% x16 = 00000001
+
+=======================================================
+ [tb_m8] ALL TESTS PASSED (0 errors)
+=======================================================
+```
+
+Doorbell → done IRQ is 142 core cycles for 8 KB = **28.8 GB/s** (91.6% of the 31.5 GB/s
+x16 Gen4 line rate); the link window remains 64 GB/s.
 
 ---
 
@@ -609,8 +678,11 @@ make lint-1024
 # Run Milestone M7 wide straddle, BDP & SVM simulation (5 tests, 1024-bit build)
 make sim-m7
 
+# Run Milestone M8 wide device-side datapath simulation (7 tests, 1024-bit build)
+make sim-m8
+
 # Run full regression suite (all lint + all simulations)
-make clean && make lint && make lint-if && make lint-1024 && make sim-csr && make sim-m2 && make sim-m3 && make sim-m4 && make sim-m5 && make sim-m6 && make sim-m7
+make clean && make lint && make lint-if && make lint-1024 && make sim-csr && make sim-m2 && make sim-m3 && make sim-m4 && make sim-m5 && make sim-m6 && make sim-m7 && make sim-m8
 
 # Clean generated build and simulation directories
 make clean
@@ -628,6 +700,7 @@ make clean
 - [x] **M5**: RTL: PRI page-fault suspend/resume FSM + per-channel fault isolation
 - [x] **M6**: RTL: AXI4-Stream extension + P2P + ECC/error handling
 - [x] **M7**: RTL: 1024-bit straddle datapath & BDP/SVM latency tuning
+- [x] **M8**: RTL: 1024-bit device-side datapath (128 B AXI-MM/stream beats, dual-slot commits) & end-to-end line-rate closure
 
 ---
 
@@ -643,4 +716,5 @@ make clean
 | **M5** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md`](docs/superpowers/specs/2026-12-02-milestone-m5-pri-fault-isolation-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m5-pri-fault-isolation.md`](docs/superpowers/plans/2026-12-02-milestone-m5-pri-fault-isolation.md) | Fault-context table (64) with whole-channel suspend gating, PRG-index matching, PRI_CTRL timeout, ERR_PRI_FAIL/ERR_PRI_TIMEOUT, ST_SUSPEND reporting |
 | **M6** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m6-stream-p2p-ecc-design.md`](docs/superpowers/specs/2026-12-02-milestone-m6-stream-p2p-ecc-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m6-stream-p2p-ecc.md`](docs/superpowers/plans/2026-12-02-milestone-m6-stream-p2p-ecc.md) | Dual-mode AXI4-Stream device port per channel (`STREAM_CTRL`: TDATA/TKEEP/TLAST/TUSER, AXI-MM idle), P2P BAR window bypass with `no_snoop` and no ATS lookup, per-channel arbiter `ch_block` (releasing a parked burst lock via the `*_d` fallback), SECDED codec package over ATC/PRI-context/reorder SRAMs with one-shot injection, live scrub, `ERR_ECC_UNCORR` abort, `ERR_ST_FRAME` (`4'hC`), CSR P2P/ECC block and CDC event stretchers. |
 | **M7** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m7-wide-straddle-bdp-svm-design.md`](docs/superpowers/specs/2026-12-02-milestone-m7-wide-straddle-bdp-svm-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m7-wide-straddle-bdp-svm.md`](docs/superpowers/plans/2026-12-02-milestone-m7-wide-straddle-bdp-svm.md) | Build-switchable 1024-bit PCIe app interface (`+define+DMA_DATA_WIDTH=1024`) with two TLP payload slots per RX beat and per-slot completion metadata, 64 tags/channel, `SLOT_AW` reorder addressing and 64 B commit strobes; `BDP_CTRL/BDP_STATUS` read-credit pipeline (outstanding MRds, stall/peak counters) gating the arbiter; ATC hit-under-miss behind `SVM_CTRL` with `SVM_STATUS` head-of-line stall/served counters. Measured link window 64 GB/s (8192 B in 64 beats) at 500 MHz. |
+| **M8** | Done | [`docs/superpowers/specs/2026-12-02-milestone-m8-wide-device-datapath-design.md`](docs/superpowers/specs/2026-12-02-milestone-m8-wide-device-datapath-design.md) | [`docs/superpowers/plans/2026-12-02-milestone-m8-wide-device-datapath.md`](docs/superpowers/plans/2026-12-02-milestone-m8-wide-device-datapath.md) | 1024-bit device-side packing: AXI-MM `awsize/arsize` = 128 B and `BEAT_BYTES=128` (4 beats per 512 B segment), H2C reorder commits stride 2 x 64 B slots with paired SECDED and one completion `bytes_received` update per wide beat, C2H 128 B AXI fetch + 128 B MWr beats, 128 B AXI4-Stream in/out beats; 7-test wide suite; measured 28.8 GB/s doorbell→IRQ (91.6% of x16 Gen4) with the 64 GB/s link window unchanged. |
 

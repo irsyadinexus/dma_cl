@@ -263,7 +263,7 @@ module tb_m7;
           rdq.push_back(e);
         end else begin
           mw_beats <= mw_beats + 1;
-          for (int i = 0; i < TLP_BYTES; i++) begin
+          for (int i = 0; i < BEAT_BYTES; i++) begin
             automatic int unsigned off = (int'(host_req.req.addr) + i) % HOST_MEM_SIZE;
             host_mem[off] <= host_req.wdata[8*i +: 8];
           end
@@ -698,7 +698,7 @@ module tb_m7;
     b0 = mw_beats;
     start_c2h_sz(4, 32'h0002_0000, 32'h0020_0000, 32'd512);
     wait_irq(4);
-    check_val("TX beats (512B / TLP)", mw_beats - b0, 512 / TLP_BYTES);
+    check_val("TX beats (512B / BEAT)", mw_beats - b0, 512 / BEAT_BYTES);
     check_val("TX host bytes", check_host(32'h000C_0000, 512, 8'h40), 0);
     clear_irq(4);
 

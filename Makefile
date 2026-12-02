@@ -23,7 +23,14 @@ RTL     := $(PKG) $(BLOCKS) $(TOP)
 # on these for anything but its not-yet-consumed storage regs.
 SKEL_WAIVE := -Wno-UNUSEDSIGNAL -Wno-UNDRIVEN -Wno-UNUSEDPARAM
 
-.PHONY: lint lint-if lint-strict lint-1024 sim-csr sim-m2 sim-m3 sim-m4 sim-m5 sim-m6 sim-m7 synth-csr clean
+.PHONY: lint lint-if lint-strict lint-1024 sim-csr sim-m2 sim-m3 sim-m4 sim-m5 sim-m6 sim-m7 sim-m8 synth-csr clean
+
+# Milestone M8 directed simulation (wide device-side packing, end-to-end rate)
+sim-m8:
+	verilator --binary -sv --timing -DDMA_DATA_WIDTH=1024 $(SKEL_WAIVE) \
+	  -Wno-WIDTHEXPAND -Wno-WIDTHTRUNC \
+	  $(RTL) sim/axi_ram.sv sim/tb_m8.sv --top-module tb_m8 -o tb_m8
+	@./obj_dir/tb_m8
 
 # Milestone M7 wide-build lint (1024-bit datapath)
 lint-1024:
