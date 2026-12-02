@@ -209,8 +209,8 @@ channel counts, and the active `DATA_WIDTH`.
 |---|---|---|---|
 | `0x000` | `ID_VERSION` | RO | `0x444D_0100` ("DM", v1.0) |
 | `0x004` | `CAPABILITIES` | RO | bits 0–5: AXIS/ATS/PASID/PRI/P2P/ECC; `[11:8]` RD ch; `[15:12]` WR ch; `[31:16]` DATA_WIDTH |
-| `0x008` | `RD_ENGINE_EN` | RW | bit 0 enable H2C engine |
-| `0x00C` | `WR_ENGINE_EN` | RW | bit 0 enable C2H engine |
+| `0x008` | `RD_ENGINE_EN` | RW | bit 0 engine enable (stored; `CH_EN` gates the mover) |
+| `0x00C` | `WR_ENGINE_EN` | RW | bit 0 engine enable (stored; `CH_EN` gates the mover) |
 | `0x010` | `RD_INT_STATUS` | RO | per-channel pending (done/abort/watermark) |
 | `0x014` | `RD_INT_CLEAR` | W1C | clear per-channel |
 | `0x018` | `WR_INT_STATUS` | RO | as above for C2H |
@@ -308,6 +308,135 @@ engine consumes elements whose `CB` matches its expected phase. Cyclic mode reus
 toggles the phase on `TCB`.
 
 See `docs/m1_descriptor_abi.md` for the complete layout and driver mapping.
+
+## Programming Model
+
+### Integration checklist
+
+1. Connect `host_req`/`host_cpl` to the PCIe application adapter (or `dwc_paa` when the DWC
+   shim is implemented); connect `ats_up`/`ats_dn` to the controller's ATS/PRI ports. If SVM
+   is unused, tie off `ats_dn` and leave `ATS_CTRL[0] = 0`.
+2. Map the APB slave into BAR0 and decode the regions listed above (common, RD channels,
+   WR channels, vendor extension).
+3. Connect each `dev_mm_m2s[n]`/`dev_mm_s2m[n]` pair to the device interconnect, or the
+   `dev_st_*` ports when that channel is put in stream mode.
+4. Connect `ch_irq[n]`/`ch_msi[n]` to the MSI-X/interrupt controller.
+5. Drive `core_clk`, `csr_clk` and `axi_clk` with their resets. `axi_clk` is currently
+   reserved (see *Known limitations*); the AXI and stream ports are `core_clk`-synchronous.
+
+### Initialisation
+
+1. Release the resets (asynchronous, active-low). Defaults: ATS/PRI/P2P off, ECC checking on,
+   BDP credit limit on at its default depth, ATC hit-under-miss on.
+2. Optional global configuration:
+   - `ATS_CTRL` (`0x9300`) bit 0 = 1 to enable address translation.
+   - `PRI_CTRL` (`0x9310`) bit 0 = 1 to enable page-fault handling; bit 1 enables the
+     timeout, `[15:8]` sets its length in core cycles.
+   - `P2P_CTRL` (`0x9320`) plus base/limit for peer windows.
+   - `ECC_CTRL` (`0x9338`) bit 0 enables SECDED checking/correction (on by default).
+   - `BDP_CTRL` (`0x9340`) bit 16 = 1 with a depth in `[15:0]` to cap outstanding reads.
+   - `SVM_CTRL` (`0x9348`) bit 0 = 1 (default) for ATC hit-under-miss.
+3. Per channel, program the direction-specific address and PASID registers:
+   - `RD_CHn_PASID` (`0x9110 + n*8`) or `WR_CHn_PASID` (`0x9210 + n*8`): `[19:0]` PASID,
+     bit 20 enable, bit 21 privileged.
+   - `RD_CHn_STREAM_CTRL` (`0x9010 + n*4`) / `WR_CHn_STREAM_CTRL` (`0x9090 + n*4`):
+     bit 0 = 1 selects the AXI4-Stream device port instead of AXI4-MM; `[31:16]` is the
+     `TUSER` seed for H2C stream beats.
+4. Leave `RD_ENGINE_EN`/`WR_ENGINE_EN` at any value; they are currently storage-only. A
+   channel moves data when its own `CH_EN` is 1 and it receives a doorbell.
+
+### Register-mode transfer
+
+The fastest path: write addresses and length, enable the channel, ring the doorbell.
+`CH_EN = 0` first to clear any previous state or sticky error.
+
+H2C (host → device):
+
+```c
+/* RD channel n: base = 0x1000 + n * 0x200 */
+wr(RD_CH(n) + 0x00, 0);          /* CH_EN = 0: reset channel state */
+wr(RD_CH(n) + 0x20, sar_lo);     /* SAR: host address (IOVA/VA when ATS is on) */
+wr(RD_CH(n) + 0x24, sar_hi);
+wr(RD_CH(n) + 0x28, dar_lo);     /* DAR: device address */
+wr(RD_CH(n) + 0x2C, dar_hi);
+wr(RD_CH(n) + 0x34, ctrl1);      /* CONTROL1: LLE=0, optional RO/NS/TC */
+wr(RD_CH(n) + 0x1C, length);     /* TRANSFER_SIZE in bytes */
+wr(RD_CH(n) + 0x00, 1);          /* CH_EN = 1 */
+wr(RD_CH(n) + 0x04, 1);          /* DOORBELL: start pulse */
+```
+
+C2H (device → host) uses the WR region (`base = 0x5000 + n * 0x200`) and swaps the
+address semantics: `SAR` is the device address, `DAR` is the host address.
+
+The channel splits the transfer into requests of at most 512 bytes and never crosses a
+4 KB boundary. Each segment becomes one PCIe read/write request; H2C writes the received
+data to the device in order.
+
+### Completion and interrupts
+
+- `CH_STATUS` (`base + 0x40`): `[1:0]` state (`0` idle, `2` running, `3` suspended,
+  `5` error), `[7:4]` error code.
+- `INT_STATUS` (`base + 0x58`): bit 0 done, bit 1 abort, bit 2 watermark. `ch_irq[n]` is the
+  OR of these pending bits, and `ch_msi[n]` carries the programmed MSI address/data.
+- Clear with `INT_CLEAR` (`base + 0x54`), writing 1 to the bit to acknowledge.
+- In register mode a completed transfer always raises done. In linked-list mode done is
+  raised only for an element whose `LIE` bit is set.
+- `XFERRED_LO/HI` (`base + 0x44`/`0x48`) reports bytes moved.
+- An abort reports its cause in `CH_STATUS[7:4]`; clear the sticky error with `CH_EN = 0`.
+
+Polling example:
+
+```c
+while ((rd(RD_CH(n) + 0x58) & 1) == 0) { /* wait for done, or use ch_irq */ }
+uint32_t st = rd(RD_CH(n) + 0x40);
+if (st & 0xF0) abort(st >> 4);       /* ERR_* code */
+else            complete(rd(RD_CH(n) + 0x44));
+wr(RD_CH(n) + 0x54, 1);              /* W1C done */
+```
+
+### Linked-list transfers
+
+1. Build 24-byte elements in host-accessible memory (see *Descriptor ABI*). The first
+   element must have `CB = 1`, matching the channel's initial expected phase.
+2. Set `CONTROL1.LLE = 1`, write `LLP_LO/HI` to the list base, enable `CH_EN`, then ring the
+   doorbell. The engine fetches each element with a read request, consumes data elements in
+   order, and advances by 24 bytes after each one.
+3. A link element (`control.LLP = 1`) takes its next pointer from `sar_lo`/`sar_hi`; setting
+   `TCB` on that element toggles the expected cycle phase, which supports cyclic rings.
+4. The engine stops when an element's `CB` does not match the expected phase — that is the
+   software-owned end marker. `LIE` on an element raises done after that element completes.
+5. Writing `CH_EN = 0` stops the channel and resets its FSM. Requests already issued to the
+   host are not drained; re-programme the channel before restarting it.
+
+### Address translation, PASID and page faults
+
+- With `ATS_CTRL[0] = 1`, every host-side address is presented untranslated; the subsystem
+  looks up `{PASID_EN, PASID, VPN}` in the 64-entry ATC and issues an ATS Translation
+  Request on a miss. Device-side addresses are never translated.
+- Set the per-channel PASID register before starting the transfer; clear bit 20 to use a
+  global/PASID-less context.
+- A translation failure or permission violation aborts the channel with `ERR_ATS_FAIL`.
+- With PRI enabled, a not-present translation in a channel raises a page request over
+  `ats_up`, parks that channel in `ST_SUSPEND`, and blocks only that channel until the host
+  answers. Failure or timeout aborts with `ERR_PRI_FAIL`/`ERR_PRI_TIMEOUT`.
+- Invalidate the ATC with `ATC_INVAL` (`0x9304`): write bit 0 to trigger, bit 1 for a global
+  flush, bit 2 for all entries of a PASID, `[19:4]` for the PASID, `[31:20]` for the VPN
+  (address bits `[23:12]`). `ATC_STATUS` reports hits and misses.
+
+### Stream mode
+
+- Set `CHn_STREAM_CTRL[0] = 1` before the doorbell. The channel's AXI4-MM port stays idle.
+- H2C pushes beats out of `dev_st_o`: payload in `tdata`, `tkeep = '1`, `tlast` on the final
+  beat of the transfer, `tuser[15:0]` from `STREAM_CTRL[31:16]`.
+- C2H consumes `dev_st_i`: interior beats must have full `tkeep` and `tlast = 0`; the final
+  transfer beat carries `tlast = 1`. A framing violation aborts with `ERR_ST_FRAME`.
+- In the 512-bit build a stream beat is 64 B; in the 1024-bit build it is 128 B.
+
+### Peer-to-peer window
+
+Set `P2P_CTRL[0] = 1`, program `P2P_BASE`/`P2P_LIMIT` (64-bit, limit exclusive), and set
+bit 1 to bypass ATS for in-window requests. Bit 2 forces `no_snoop` for those requests.
+`P2P_STATUS[15:0]` counts accepted in-window requests; bit 16 mirrors the enable.
 
 ## Repository Layout
 
@@ -454,10 +583,11 @@ Measured throughput in the 1024-bit build at the 500 MHz model (`tb_m8`):
 - **Register reconciliation**: offsets and bit positions follow the HDMA model used by the
   Linux driver, but several fields are still marked `⚑RECONCILE`. Lock them against the
   target databook and driver headers before tape-out.
-- **Unconsumed registers**: `PREFETCH`, `HANDSHAKE`, `CYCLE_SYNC` and `INT_SETUP` are
-  read/write storage, and `SOFT_RESET` emits a one-cycle pulse; none is consumed by the
-  movers yet. IRQs are driven by the done/abort pending bits, and the watermark event source
-  is tied low (`stat.watermark_irq = 0`), so the watermark pending bit never sets.
+- **Unconsumed registers**: `RD_ENGINE_EN`, `WR_ENGINE_EN`, `PREFETCH`, `HANDSHAKE`,
+  `CYCLE_SYNC` and `INT_SETUP` are read/write storage, and `SOFT_RESET` emits a one-cycle
+  pulse; none is consumed by the movers yet. IRQs are driven by the done/abort pending bits,
+  and the watermark event source is tied low (`stat.watermark_irq = 0`), so the watermark
+  pending bit never sets.
 - **Synthesis**: only the register block has an automated synthesis check. The full core is
   lint-clean in Verilator but has not been synthesized in this repository.
 - **Simulation model**: `sim/axi_ram.sv` is a behavioral AXI4-MM slave for testbenches, not
